@@ -646,6 +646,14 @@ static float* s_attn_V   = nullptr; static size_t s_cap_V   = 0;
 static float* s_attn_S   = nullptr; static size_t s_cap_S   = 0;
 static float* s_attn_ctx = nullptr; static size_t s_cap_ctx = 0;
 
+// Phase 15: FA2 static scratch buffers
+static float* s_fa2_O  = nullptr; static size_t s_fa2_cap_O  = 0;
+static float* s_fa2_L  = nullptr; static size_t s_fa2_cap_L  = 0;
+static float* s_fa2_dO = nullptr; static size_t s_fa2_cap_dO = 0;
+static float* s_fa2_dQ = nullptr; static size_t s_fa2_cap_dQ = 0;
+static float* s_fa2_dK = nullptr; static size_t s_fa2_cap_dK = 0;
+static float* s_fa2_dV = nullptr; static size_t s_fa2_cap_dV = 0;
+
 static void growAttnBuf(float** buf, size_t* cap, size_t need)
 {
     if (need > *cap) {
@@ -714,4 +722,329 @@ AttentionOutput gpuScaledCausalAttention(
         for (int j = 0; j < seqLen;  j++) out.weights[i][j] = flatS[i * seqLen + j];
     }
     return out;
+}
+
+// =============================================================================
+// Phase 15: Flash Attention 2 — fused forward+backward, O(N) HBM traffic.
+//
+// Forward: one block per query row i, blockDim = headDim threads.
+//   Each block iterates j=0..i, loading K[j]/V[j] into SRAM, computing the
+//   online-softmax update in registers. Never materialises the N×N score matrix.
+//   Outputs O[i] and L[i] = m_i + log(l_i) (log-sum-exp normaliser).
+//
+// Backward dQ: one block per query row i, iterates j=0..i.
+//   Recomputes P_ij = exp(S_ij − L[i]) on the fly; accumulates dQ[i].
+//
+// Backward dK/dV: one block per key row j, iterates i=j..N-1.
+//   Recomputes P_ij; accumulates dK[j] and dV[j].
+//
+// All reductions use a simple parallel tree over headDim threads (requires
+// headDim to be a power of 2; headDim=64 satisfies this).
+// Shared memory per block:
+//   Forward:      3 × headDim × 4 B  = 768 B  for d=64
+//   Backward dQ:  4 × headDim × 4 B  = 1024 B
+//   Backward dKV: 5 × headDim × 4 B  = 1280 B
+// =============================================================================
+
+__global__ void fa2FwdKernel(
+    const float* __restrict__ Q,   // [N, d]
+    const float* __restrict__ K,   // [N, d]
+    const float* __restrict__ V,   // [N, d]
+    float*       __restrict__ O,   // [N, d]
+    float*       __restrict__ L,   // [N]  log-sum-exp per row
+    int N, int d, float scale)
+{
+    int i   = blockIdx.x;
+    int tid = threadIdx.x;
+    if (i >= N || tid >= d) return;
+
+    extern __shared__ float smem[];
+    float* sk   = smem;        // [d]
+    float* sv   = smem + d;    // [d]
+    float* sred = smem + 2*d;  // [d]
+
+    float q_val = Q[i * d + tid];
+    float o_acc = 0.0f;
+    float m_i   = -1e30f;
+    float l_i   = 0.0f;
+
+    for (int j = 0; j <= i; j++) {
+        sk[tid] = K[j * d + tid];
+        sv[tid] = V[j * d + tid];
+        __syncthreads();
+
+        // S_j = dot(Q[i], K[j]) * scale  (parallel reduction)
+        sred[tid] = q_val * sk[tid];
+        __syncthreads();
+        for (int s = d >> 1; s > 0; s >>= 1) {
+            if (tid < s) sred[tid] += sred[tid + s];
+            __syncthreads();
+        }
+        float s_j = sred[0] * scale;
+
+        float m_new   = fmaxf(m_i, s_j);
+        float exp_old = expf(m_i - m_new);
+        float exp_new = expf(s_j - m_new);
+        o_acc = exp_old * o_acc + exp_new * sv[tid];
+        l_i   = exp_old * l_i   + exp_new;
+        m_i   = m_new;
+        __syncthreads();
+    }
+
+    O[i * d + tid] = o_acc / fmaxf(l_i, 1e-9f);
+    if (tid == 0) L[i] = m_i + logf(fmaxf(l_i, 1e-9f));
+}
+
+__global__ void fa2BwdDqKernel(
+    const float* __restrict__ Q,   // [N, d]
+    const float* __restrict__ K,   // [N, d]
+    const float* __restrict__ V,   // [N, d]
+    const float* __restrict__ O,   // [N, d]
+    const float* __restrict__ dO,  // [N, d]
+    const float* __restrict__ L,   // [N]
+    float*       __restrict__ dQ,  // [N, d]
+    int N, int d, float scale)
+{
+    int i   = blockIdx.x;
+    int tid = threadIdx.x;
+    if (i >= N || tid >= d) return;
+
+    extern __shared__ float smem[];
+    float* sk   = smem;        // [d]
+    float* sv   = smem + d;    // [d]
+    float* sred = smem + 2*d;  // [d]  (reused for multiple reductions)
+    float* sDi  = smem + 3*d;  // [d]  for D_i computation
+
+    float q_val  = Q[i * d + tid];
+    float o_val  = O[i * d + tid];
+    float do_val = dO[i * d + tid];
+    float l_i    = L[i];
+
+    // D_i = dot(dO[i], O[i])
+    sDi[tid] = do_val * o_val;
+    __syncthreads();
+    for (int s = d >> 1; s > 0; s >>= 1) {
+        if (tid < s) sDi[tid] += sDi[tid + s];
+        __syncthreads();
+    }
+    float D_i = sDi[0];
+
+    float dq_acc = 0.0f;
+
+    for (int j = 0; j <= i; j++) {
+        sk[tid] = K[j * d + tid];
+        sv[tid] = V[j * d + tid];
+        __syncthreads();
+
+        // S_ij = dot(Q[i], K[j]) * scale
+        sred[tid] = q_val * sk[tid];
+        __syncthreads();
+        for (int s = d >> 1; s > 0; s >>= 1) {
+            if (tid < s) sred[tid] += sred[tid + s];
+            __syncthreads();
+        }
+        float p_ij = expf(sred[0] * scale - l_i);
+
+        // dO[i] · V[j]
+        sred[tid] = do_val * sv[tid];
+        __syncthreads();
+        for (int s = d >> 1; s > 0; s >>= 1) {
+            if (tid < s) sred[tid] += sred[tid + s];
+            __syncthreads();
+        }
+        float do_v = sred[0];
+
+        dq_acc += p_ij * (do_v - D_i) * sk[tid] * scale;
+        __syncthreads();
+    }
+
+    dQ[i * d + tid] = dq_acc;
+}
+
+__global__ void fa2BwdDkvKernel(
+    const float* __restrict__ Q,   // [N, d]
+    const float* __restrict__ K,   // [N, d]
+    const float* __restrict__ V,   // [N, d]
+    const float* __restrict__ O,   // [N, d]
+    const float* __restrict__ dO,  // [N, d]
+    const float* __restrict__ L,   // [N]
+    float*       __restrict__ dK,  // [N, d]
+    float*       __restrict__ dV,  // [N, d]
+    int N, int d, float scale)
+{
+    int j   = blockIdx.x;   // key/value position
+    int tid = threadIdx.x;
+    if (j >= N || tid >= d) return;
+
+    extern __shared__ float smem[];
+    float* sq   = smem;        // [d]  Q[i]
+    float* sdo  = smem + d;    // [d]  dO[i]
+    float* sred = smem + 2*d;  // [d]  reduction (reused)
+    float* sDi  = smem + 3*d;  // [d]  for D_i reduction
+    float* so_  = smem + 4*d;  // [d]  O[i]  (temporary for D_i)
+
+    float k_val  = K[j * d + tid];
+    float v_val  = V[j * d + tid];
+    float dk_acc = 0.0f;
+    float dv_acc = 0.0f;
+
+    for (int i = j; i < N; i++) {      // causal: i >= j
+        sq[tid]  = Q[i * d + tid];
+        sdo[tid] = dO[i * d + tid];
+        so_[tid] = O[i * d + tid];
+        __syncthreads();
+
+        // D_i = dot(dO[i], O[i])
+        sDi[tid] = sdo[tid] * so_[tid];
+        __syncthreads();
+        for (int s = d >> 1; s > 0; s >>= 1) {
+            if (tid < s) sDi[tid] += sDi[tid + s];
+            __syncthreads();
+        }
+        float D_i = sDi[0];
+
+        // S_ij = dot(Q[i], K[j]) * scale
+        sred[tid] = sq[tid] * k_val;
+        __syncthreads();
+        for (int s = d >> 1; s > 0; s >>= 1) {
+            if (tid < s) sred[tid] += sred[tid + s];
+            __syncthreads();
+        }
+        float p_ij = expf(sred[0] * scale - L[i]);
+
+        // dV[j] += P_ij * dO[i]
+        dv_acc += p_ij * sdo[tid];
+
+        // dO[i] · V[j]
+        sred[tid] = sdo[tid] * v_val;
+        __syncthreads();
+        for (int s = d >> 1; s > 0; s >>= 1) {
+            if (tid < s) sred[tid] += sred[tid + s];
+            __syncthreads();
+        }
+        float do_v = sred[0];
+
+        dk_acc += p_ij * (do_v - D_i) * sq[tid] * scale;
+        __syncthreads();
+    }
+
+    dK[j * d + tid] = dk_acc;
+    dV[j * d + tid] = dv_acc;
+}
+
+FlashAttnResult gpuFlashCausalAttention(
+    const std::vector<std::vector<float>>& Q,
+    const std::vector<std::vector<float>>& K,
+    const std::vector<std::vector<float>>& V)
+{
+    int N = (int)Q.size();
+    int d = (int)Q[0].size();
+    float scale = 1.0f / sqrtf((float)d);
+
+    size_t szNd = (size_t)N * d * sizeof(float);
+    size_t szN  = (size_t)N       * sizeof(float);
+
+    growAttnBuf(&s_attn_Q,   &s_cap_Q,   szNd);
+    growAttnBuf(&s_attn_K,   &s_cap_K,   szNd);
+    growAttnBuf(&s_attn_V,   &s_cap_V,   szNd);
+    growAttnBuf(&s_fa2_O,    &s_fa2_cap_O,  szNd);
+    growAttnBuf(&s_fa2_L,    &s_fa2_cap_L,  szN);
+
+    std::vector<float> flatQ(N * d), flatK(N * d), flatV(N * d);
+    for (int i = 0; i < N; i++)
+        for (int dd = 0; dd < d; dd++) {
+            flatQ[i*d+dd] = Q[i][dd];
+            flatK[i*d+dd] = K[i][dd];
+            flatV[i*d+dd] = V[i][dd];
+        }
+    CHECK_CUDA(cudaMemcpy(s_attn_Q, flatQ.data(), szNd, cudaMemcpyHostToDevice));
+    CHECK_CUDA(cudaMemcpy(s_attn_K, flatK.data(), szNd, cudaMemcpyHostToDevice));
+    CHECK_CUDA(cudaMemcpy(s_attn_V, flatV.data(), szNd, cudaMemcpyHostToDevice));
+
+    size_t smemFwd = (size_t)3 * d * sizeof(float);
+    fa2FwdKernel<<<N, d, smemFwd>>>(s_attn_Q, s_attn_K, s_attn_V,
+                                    s_fa2_O, s_fa2_L, N, d, scale);
+    CHECK_CUDA(cudaDeviceSynchronize());
+
+    std::vector<float> flatO(N * d), flatL(N);
+    CHECK_CUDA(cudaMemcpy(flatO.data(), s_fa2_O, szNd, cudaMemcpyDeviceToHost));
+    CHECK_CUDA(cudaMemcpy(flatL.data(), s_fa2_L, szN,  cudaMemcpyDeviceToHost));
+
+    FlashAttnResult out;
+    out.context.assign(N, std::vector<float>(d));
+    out.L = flatL;
+    for (int i = 0; i < N; i++)
+        for (int dd = 0; dd < d; dd++)
+            out.context[i][dd] = flatO[i*d+dd];
+    return out;
+}
+
+FlashAttnGrad gpuFlashCausalAttentionBwd(
+    const std::vector<std::vector<float>>& Q,
+    const std::vector<std::vector<float>>& K,
+    const std::vector<std::vector<float>>& V,
+    const std::vector<std::vector<float>>& O,
+    const std::vector<std::vector<float>>& dO,
+    const std::vector<float>& L)
+{
+    int N = (int)Q.size();
+    int d = (int)Q[0].size();
+    float scale = 1.0f / sqrtf((float)d);
+
+    size_t szNd = (size_t)N * d * sizeof(float);
+    size_t szN  = (size_t)N       * sizeof(float);
+
+    growAttnBuf(&s_attn_Q,   &s_cap_Q,   szNd);
+    growAttnBuf(&s_attn_K,   &s_cap_K,   szNd);
+    growAttnBuf(&s_attn_V,   &s_cap_V,   szNd);
+    growAttnBuf(&s_fa2_O,    &s_fa2_cap_O,  szNd);
+    growAttnBuf(&s_fa2_L,    &s_fa2_cap_L,  szN);
+    growAttnBuf(&s_fa2_dO,   &s_fa2_cap_dO, szNd);
+    growAttnBuf(&s_fa2_dQ,   &s_fa2_cap_dQ, szNd);
+    growAttnBuf(&s_fa2_dK,   &s_fa2_cap_dK, szNd);
+    growAttnBuf(&s_fa2_dV,   &s_fa2_cap_dV, szNd);
+
+    std::vector<float> flatQ(N*d), flatK(N*d), flatV(N*d), flatO(N*d), flatdO(N*d);
+    for (int i = 0; i < N; i++)
+        for (int dd = 0; dd < d; dd++) {
+            flatQ[i*d+dd]  = Q[i][dd];
+            flatK[i*d+dd]  = K[i][dd];
+            flatV[i*d+dd]  = V[i][dd];
+            flatO[i*d+dd]  = O[i][dd];
+            flatdO[i*d+dd] = dO[i][dd];
+        }
+    CHECK_CUDA(cudaMemcpy(s_attn_Q,  flatQ.data(),  szNd, cudaMemcpyHostToDevice));
+    CHECK_CUDA(cudaMemcpy(s_attn_K,  flatK.data(),  szNd, cudaMemcpyHostToDevice));
+    CHECK_CUDA(cudaMemcpy(s_attn_V,  flatV.data(),  szNd, cudaMemcpyHostToDevice));
+    CHECK_CUDA(cudaMemcpy(s_fa2_O,   flatO.data(),  szNd, cudaMemcpyHostToDevice));
+    CHECK_CUDA(cudaMemcpy(s_fa2_L,   L.data(),      szN,  cudaMemcpyHostToDevice));
+    CHECK_CUDA(cudaMemcpy(s_fa2_dO,  flatdO.data(), szNd, cudaMemcpyHostToDevice));
+
+    size_t smemDq  = (size_t)4 * d * sizeof(float);
+    size_t smemDkv = (size_t)5 * d * sizeof(float);
+
+    fa2BwdDqKernel <<<N, d, smemDq >>>(s_attn_Q, s_attn_K, s_attn_V,
+                                        s_fa2_O,  s_fa2_dO, s_fa2_L,
+                                        s_fa2_dQ, N, d, scale);
+    fa2BwdDkvKernel<<<N, d, smemDkv>>>(s_attn_Q, s_attn_K, s_attn_V,
+                                        s_fa2_O,  s_fa2_dO, s_fa2_L,
+                                        s_fa2_dK, s_fa2_dV, N, d, scale);
+    CHECK_CUDA(cudaDeviceSynchronize());
+
+    std::vector<float> flatdQ(N*d), flatdK(N*d), flatdV(N*d);
+    CHECK_CUDA(cudaMemcpy(flatdQ.data(), s_fa2_dQ, szNd, cudaMemcpyDeviceToHost));
+    CHECK_CUDA(cudaMemcpy(flatdK.data(), s_fa2_dK, szNd, cudaMemcpyDeviceToHost));
+    CHECK_CUDA(cudaMemcpy(flatdV.data(), s_fa2_dV, szNd, cudaMemcpyDeviceToHost));
+
+    FlashAttnGrad grad;
+    grad.dQ.assign(N, std::vector<float>(d));
+    grad.dK.assign(N, std::vector<float>(d));
+    grad.dV.assign(N, std::vector<float>(d));
+    for (int i = 0; i < N; i++)
+        for (int dd = 0; dd < d; dd++) {
+            grad.dQ[i][dd] = flatdQ[i*d+dd];
+            grad.dK[i][dd] = flatdK[i*d+dd];
+            grad.dV[i][dd] = flatdV[i*d+dd];
+        }
+    return grad;
 }

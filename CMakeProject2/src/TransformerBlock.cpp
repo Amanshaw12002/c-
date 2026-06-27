@@ -19,7 +19,8 @@ TransformerBlock::TransformerBlock(int dimension, int numHeads, int numKVHeads, 
 {
     ffn.setDropout(dropout);
 
-    lastAttnWeights.resize(numHeads);
+    lastAttnL.resize(numHeads);
+    lastAttnOut.resize(numHeads);
     kCache.resize(numKVHeads);
     vCache.resize(numKVHeads);
     lastK.resize(numKVHeads);
@@ -150,23 +151,23 @@ std::vector<std::vector<float>> TransformerBlock::forward(
                 }
         }
 
-        // Per-head attention (GPU kernels)
+        // Phase 15: per-head FA2 forward — stores L (log-sum-exp) instead of full weight matrix
         for (int h = 0; h < numHeads; h++) {
             int kv     = h * numKVHeads / numHeads;
             int offset = h * headDim;
 
-            // Extract Q for this head from the fused lastQ
             std::vector<std::vector<float>> Qh(seqLen, std::vector<float>(headDim));
             for (size_t t = 0; t < seqLen; t++)
                 for (int d = 0; d < headDim; d++)
                     Qh[t][d] = lastQ[t][offset + d];
 
-            auto attn = gpuScaledCausalAttention(Qh, lastK[kv], lastV[kv]);
-            lastAttnWeights[h] = attn.weights;
+            auto fa = gpuFlashCausalAttention(Qh, lastK[kv], lastV[kv]);
+            lastAttnL[h]   = fa.L;
+            lastAttnOut[h] = fa.context;
 
             for (size_t i = 0; i < seqLen; i++)
                 for (int d = 0; d < headDim; d++)
-                    concat[i][offset + d] = attn.context[i][d];
+                    concat[i][offset + d] = fa.context[i][d];
         }
     } else {
         // Inference: build KV cache with fused projection
@@ -257,7 +258,8 @@ std::vector<std::vector<float>> TransformerBlock::forward(
         lastQ        = {};
         lastK.assign(numKVHeads, {});
         lastV.assign(numKVHeads, {});
-        lastAttnWeights.assign(numHeads, {});
+        lastAttnL.assign(numHeads, {});
+        lastAttnOut.assign(numHeads, {});
         lastConcat   = {};
         lastPostAttn = {};
         lastNorm2Out = {};
@@ -307,9 +309,7 @@ std::vector<std::vector<float>> TransformerBlock::backward(
     // Phase 13: Wo weight gradient via GEMM (replaces O(seqLen×dim²) CPU loop)
     Wo.adamUpdateGEMM(dProj, lastConcat, learningRate);
 
-    // --- Attention backward (unchanged — still per-head) ---
-    float scale = 1.0f / std::sqrt((float)headDim);
-
+    // --- Phase 15: FA2 attention backward — GPU recompute, no stored N×N weights ---
     std::vector<std::vector<std::vector<float>>> dQ_all(numHeads,
         std::vector<std::vector<float>>(seqLen, std::vector<float>(headDim, 0.0f)));
     std::vector<std::vector<std::vector<float>>> dK_kv(numKVHeads,
@@ -321,51 +321,30 @@ std::vector<std::vector<float>> TransformerBlock::backward(
         int kv     = h * numKVHeads / numHeads;
         int offset = h * headDim;
 
-        // Extract per-head Q from fused lastQ
+        // Extract per-head Q, O, dO
         std::vector<std::vector<float>> Qh(seqLen, std::vector<float>(headDim));
+        std::vector<std::vector<float>> Oh(seqLen, std::vector<float>(headDim));
+        std::vector<std::vector<float>> dOh(seqLen, std::vector<float>(headDim));
         for (size_t t = 0; t < seqLen; t++)
-            for (int d = 0; d < headDim; d++)
-                Qh[t][d] = lastQ[t][offset + d];
+            for (int d = 0; d < headDim; d++) {
+                Qh[t][d]  = lastQ[t][offset + d];
+                Oh[t][d]  = lastAttnOut[h][t][d];
+                dOh[t][d] = dConcat[t][offset + d];
+            }
 
-        const auto& K = lastK[kv];
-        const auto& V = lastV[kv];
-        const auto& A = lastAttnWeights[h];
+        // GPU FA2 backward: recomputes P_ij on-the-fly from Q,K,V,L
+        auto g = gpuFlashCausalAttentionBwd(Qh, lastK[kv], lastV[kv],
+                                             Oh, dOh, lastAttnL[h]);
 
-        std::vector<std::vector<float>> dV_h(seqLen, std::vector<float>(headDim, 0.0f));
-        std::vector<std::vector<float>> dA(seqLen, std::vector<float>(seqLen, 0.0f));
+        // Inverse RoPE on dQ and dK (same as before — gradients are in rotated space)
+        applyRoPEInverse(g.dQ, 0);
+        applyRoPEInverse(g.dK, 0);
 
-        for (size_t i = 0; i < seqLen; i++)
-            for (size_t j = 0; j <= i; j++)
-                for (int d = 0; d < headDim; d++) {
-                    float dc = dConcat[i][offset + d];
-                    dV_h[j][d] += A[i][j] * dc;
-                    dA[i][j]   += dc * V[j][d];
-                }
-
-        std::vector<std::vector<float>> dScores(seqLen, std::vector<float>(seqLen, 0.0f));
-        for (size_t i = 0; i < seqLen; i++) {
-            float dot = 0.0f;
-            for (size_t k2 = 0; k2 <= i; k2++) dot += dA[i][k2] * A[i][k2];
-            for (size_t j = 0; j <= i; j++)
-                dScores[i][j] = A[i][j] * (dA[i][j] - dot);
-        }
-
-        std::vector<std::vector<float>> dK_h(seqLen, std::vector<float>(headDim, 0.0f));
-        for (size_t i = 0; i < seqLen; i++)
-            for (size_t j = 0; j <= i; j++)
-                for (int d = 0; d < headDim; d++) {
-                    dQ_all[h][i][d] += dScores[i][j] * K[j][d] * scale;
-                    dK_h[j][d]      += dScores[i][j] * Qh[i][d] * scale;
-                }
-
-        // Inverse RoPE on per-head dQ/dK
-        applyRoPEInverse(dQ_all[h], 0);
-        applyRoPEInverse(dK_h, 0);
-
+        dQ_all[h] = std::move(g.dQ);
         for (size_t i = 0; i < seqLen; i++)
             for (int d = 0; d < headDim; d++) {
-                dK_kv[kv][i][d] += dK_h[i][d];
-                dV_kv[kv][i][d] += dV_h[i][d];
+                dK_kv[kv][i][d] += g.dK[i][d];
+                dV_kv[kv][i][d] += g.dV[i][d];
             }
     }
 

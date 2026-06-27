@@ -33,7 +33,11 @@ public:
     int predict(const std::vector<int>& ids);
 
     void save(const std::string& path);
-    void load(const std::string& path);
+    bool load(const std::string& path);  // returns false if architecture mismatch, true on success
+
+    // Phase 16: safetensors — binary format, exact precision, metadata-validated
+    void saveSafetensors(const std::string& path);
+    bool loadSafetensors(const std::string& path);  // false on mismatch
 
     void clearKVCache();
 

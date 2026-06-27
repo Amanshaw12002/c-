@@ -4,24 +4,27 @@
 A from-scratch autoregressive transformer language model in C++/CUDA. Trains on a text corpus, learns BPE tokenization, and generates text. Built with cuBLAS for GPU-accelerated matrix operations.
 
 ## Current phase
-Phases 1–12 complete.
+Phases 1–16 complete.
 - Phase 3: RMSNorm, RoPE, KV-cache
 - Phase 4: Sequence training, instruction tuning (loss masking), repetition penalty
 - Phase 5: GPU attention kernels (CUDA — scores, softmax, context)
 - Phase 6: DPO preference optimization with frozen reference model
-- Phase 7: Architecture upgrades — GQA (12q/4kv heads), SwiGLU FFN (W1·silu×W3→W2), GPU Adam kernel, 768-dim 12-layer 2048-ctx model
+- Phase 7: Architecture upgrades — GQA (16q/4kv heads), SwiGLU FFN (W1·silu×W3→W2), GPU Adam kernel, 1024-dim 16-layer 2048-ctx model
 - Phase 8: Tiled attention kernels — fixes seqLen>1024 crash; shared-memory 16×16 tiled Q·Kᵀ, parallel-reduction softmax (256 threads/row), tiled A·V
 - Phase 9: FP16 mixed precision — `Matrix::enableFP16()` uses `cublasGemmEx` with tensor cores, accumulates in FP32; enabled via `cfg.useFP16=true`
 - Phase 10: Gradient checkpointing — `TransformerBlock::setGradCheckpoint(true)` saves only layer input + dropout masks during forward, recomputes activations in backward; enabled via `cfg.gradCheckpoint=true`
 - Phase 11: Fused QKV projection — replaced per-head Wqs/Wks/Wvs with single `Wq[dim×dim]`, `Wk[kvDim×dim]`, `Wv[kvDim×dim]`; 3 GEMMs per layer instead of numHeads+2×numKVHeads; forward splits fused output into per-head for GPU attention; backward accumulates gradients into fused tensors; save/load uses WQ/WK/WV tags
 - Phase 12: GPU buffer caching + batched backward GEMMs — `multiplyBatchTranspose` (one GEMM for all backward input-grad passes, replacing per-token loops); persistent `d_grad` in Adam (no malloc/free per update); `fp16WeightsDirty` flag (weight FP16 re-conversion only after Adam, not every forward call); static attention scratch buffers (5 permanent device allocations for Q/K/V/S/ctx, replacing 5 malloc/frees per head per call); cached `d_input_hp` __half buffer in FP16 path
 - Phase 13: GPU weight gradient accumulation — `Matrix::adamUpdateGEMM(dOut, input, lr)` computes `W_grad = dOut^T × input` via one `cublasSgemm` (OP_N/OP_T, col-major identity), then runs Adam; replaces O(seqLen×dim²) CPU triple-loops in Wo/Wq/Wk/Wv (TransformerBlock), W1/W2/W3 (FeedForwardNetwork), and Wo (OutputLayer); flat tensors for Wq/Wk/Wv now assembled once and reused for both weight-grad GEMM and input-grad GEMM
+- Phase 14: (reserved for sentencepiece — pending git clone approval)
+- Phase 15: Flash Attention 2 — `gpuFlashCausalAttention` / `gpuFlashCausalAttentionBwd`; three new CUDA kernels (fa2FwdKernel, fa2BwdDqKernel, fa2BwdDkvKernel); O(N) HBM traffic vs O(N²) for naive approach; eliminates stored N×N weight matrix, stores only L[N] log-sum-exp normaliser per head; backward recomputes P_ij on-the-fly; replaces the last CPU attention backward loop (previously the only remaining CPU-side backward work)
+- Phase 16: safetensors format — `Model::saveSafetensors` / `loadSafetensors`; binary F32 + JSON header with shape/dtype metadata; architecture mismatch detected at load time from header; Trainer checkpoint now writes `.safetensors`, falls back to legacy `.txt` on load; readable by Python/HuggingFace tools
 
 ## Active hyperparameters (ModelConfig.h / main.cpp)
-- dimension: 768
-- numHeads: 12
-- numKVHeads: 4  (GQA — 3 query heads share each KV head)
-- numLayers: 12
+- dimension: 1024
+- numHeads: 16
+- numKVHeads: 4  (GQA — 4 query heads share each KV head)
+- numLayers: 16
 - contextLength: 2048
 - dropout: 0.1
 - peakLR: 3e-4
@@ -38,8 +41,8 @@ Phases 1–12 complete.
 ```
 Input tokens
     → Embedding (vocabSize × dim)
-    → TransformerBlock × 12
-        RMSNorm → MultiHead Attention (12q/4kv heads GQA, RoPE, causal masked, GPU kernels) → residual
+    → TransformerBlock × 16
+        RMSNorm → MultiHead Attention (16q/4kv heads GQA, RoPE, causal masked, GPU kernels) → residual
         RMSNorm → FeedForwardNetwork SwiGLU (W1·silu×W3→W2, hiddenDim=⌈8d/3⌉ rounded to 64) → residual
     → OutputLayer (dim → vocabSize logits)
     → softmax → cross-entropy loss
@@ -122,7 +125,7 @@ Build only works via existing CMakeCache (`cmake --build out/build/x64-Release`)
 - Do not add constructor to TransformerBlock without passing numHeads — it comes from ModelConfig
 
 ## Known limitations
-- `attnScoresKernel` backward still runs on CPU (attention weight gradients computed in TransformerBlock::backward loop)
+- FA2 backward processes one head at a time on GPU; dK/dV kernel iterates i=j..N which is serial per-block (could be further parallelised with atomics)
 - No loss scaling for FP16 gradients (only forward uses FP16; backward is FP32)
 - Gradient checkpointing recomputes with new dropout (different random mask vs. original forward); saves the MASKS before clearing to restore them accurately
 - Static attention scratch buffers (s_attn_Q/K/V/S/ctx) are never freed — acceptable for a single-GPU training process lifetime

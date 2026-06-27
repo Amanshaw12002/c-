@@ -177,7 +177,7 @@ Model& Trainer::getModel() { return model; }
 
 void Trainer::saveCheckpoint(const std::string& dir)
 {
-    model.save(dir + "/model.txt");
+    model.saveSafetensors(dir + "/model.safetensors");
     std::ofstream meta(dir + "/step.txt");
     meta << globalStep << "\n";
     std::cout << "[CHECKPOINT] Saved at step " << globalStep << "\n";
@@ -185,8 +185,20 @@ void Trainer::saveCheckpoint(const std::string& dir)
 
 void Trainer::loadCheckpoint(const std::string& dir)
 {
-    model.load(dir + "/model.txt");
-    std::ifstream meta(dir + "/step.txt");
-    if (meta.is_open()) meta >> globalStep;
-    std::cout << "[CHECKPOINT] Loaded from step " << globalStep << "\n";
+    // Try safetensors first, fall back to legacy text format
+    bool ok = false;
+    std::ifstream probe(dir + "/model.safetensors", std::ios::binary);
+    if (probe.is_open()) {
+        probe.close();
+        ok = model.loadSafetensors(dir + "/model.safetensors");
+    } else {
+        ok = model.load(dir + "/model.txt");
+    }
+    if (ok) {
+        std::ifstream meta(dir + "/step.txt");
+        if (meta.is_open()) meta >> globalStep;
+        std::cout << "[CHECKPOINT] Loaded from step " << globalStep << "\n";
+    } else {
+        std::cout << "[CHECKPOINT] Architecture mismatch — starting from step 0.\n";
+    }
 }

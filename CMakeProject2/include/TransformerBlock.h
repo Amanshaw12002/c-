@@ -66,7 +66,9 @@ private:
     std::vector<std::vector<float>>              lastQ;   // [seqLen, dim]
     std::vector<std::vector<std::vector<float>>> lastK;   // [numKVHeads, seqLen, headDim]
     std::vector<std::vector<std::vector<float>>> lastV;   // [numKVHeads, seqLen, headDim]
-    std::vector<std::vector<std::vector<float>>> lastAttnWeights;  // [numHeads, seqLen, seqLen]
+    // Phase 15: FA2 replaces O(N²) weight storage with O(N) log-sum-exp normaliser per head
+    std::vector<std::vector<float>>              lastAttnL;    // [numHeads, seqLen]
+    std::vector<std::vector<std::vector<float>>> lastAttnOut;  // [numHeads, seqLen, headDim]
     std::vector<std::vector<float>> lastConcat;
     std::vector<std::vector<float>> attnDropoutMask;
 

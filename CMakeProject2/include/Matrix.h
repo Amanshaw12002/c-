@@ -75,3 +75,26 @@ AttentionOutput gpuScaledCausalAttention(
     const std::vector<std::vector<float>>& Q,
     const std::vector<std::vector<float>>& K,
     const std::vector<std::vector<float>>& V);
+
+// Phase 15: Flash Attention 2 — O(N) HBM, no N×N score matrix stored.
+struct FlashAttnResult {
+    std::vector<std::vector<float>> context;   // [N, d]
+    std::vector<float>              L;          // [N] log-sum-exp normaliser
+};
+
+struct FlashAttnGrad {
+    std::vector<std::vector<float>> dQ, dK, dV; // each [N, d]
+};
+
+FlashAttnResult gpuFlashCausalAttention(
+    const std::vector<std::vector<float>>& Q,
+    const std::vector<std::vector<float>>& K,
+    const std::vector<std::vector<float>>& V);
+
+FlashAttnGrad gpuFlashCausalAttentionBwd(
+    const std::vector<std::vector<float>>& Q,
+    const std::vector<std::vector<float>>& K,
+    const std::vector<std::vector<float>>& V,
+    const std::vector<std::vector<float>>& O,
+    const std::vector<std::vector<float>>& dO,
+    const std::vector<float>&              L);

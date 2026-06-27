@@ -1,11 +1,15 @@
 #include "../include/Model.h"
+#include "../include/json.hpp"
 #include <cmath>
 #include <random>
 #include <fstream>
+#include <sstream>
 #include <algorithm>
 #include <numeric>
 #include <unordered_set>
 #include <iostream>
+#include <cstdint>
+#include <cstring>
 
 Model::Model(ModelConfig config)
     : cfg(config),
@@ -200,10 +204,10 @@ void Model::save(const std::string& path)
     std::cout << "[MODEL] Saved to " << path << "\n";
 }
 
-void Model::load(const std::string& path)
+bool Model::load(const std::string& path)
 {
     std::ifstream in(path);
-    if (!in.is_open()) { std::cerr << "[MODEL] Cannot open " << path << "\n"; return; }
+    if (!in.is_open()) { std::cerr << "[MODEL] Cannot open " << path << "\n"; return false; }
 
     auto readMatrix = [&](Matrix& M) {
         std::string tag; int rows, cols;
@@ -213,12 +217,20 @@ void Model::load(const std::string& path)
                 in >> M.at(r, c);
     };
 
-    std::string tok; int val;
-    in >> tok >> val;  // DIM
-    in >> tok >> val;  // LAYERS
-    in >> tok >> val;  // HEADS
-    in >> tok >> val;  // KVHEADS
-    in >> tok >> val;  // VOCAB
+    std::string tok; int savedDim, savedLayers, savedHeads, savedKVHeads, savedVocab;
+    in >> tok >> savedDim;       // DIM
+    in >> tok >> savedLayers;    // LAYERS
+    in >> tok >> savedHeads;     // HEADS
+    in >> tok >> savedKVHeads;   // KVHEADS
+    in >> tok >> savedVocab;     // VOCAB
+
+    if (savedDim != cfg.dimension || savedLayers != cfg.numLayers || savedHeads != cfg.numHeads) {
+        std::cerr << "[MODEL] Checkpoint architecture mismatch:\n"
+                  << "  saved : dim=" << savedDim << " layers=" << savedLayers << " heads=" << savedHeads << "\n"
+                  << "  current: dim=" << cfg.dimension << " layers=" << cfg.numLayers << " heads=" << cfg.numHeads << "\n"
+                  << "[MODEL] Skipping load — training from scratch with current config.\n";
+        return false;
+    }
 
     std::string embTag; int embVocab, embDim;
     in >> embTag >> embVocab >> embDim;
@@ -244,9 +256,166 @@ void Model::load(const std::string& path)
     }
 
     std::cout << "[MODEL] Loaded from " << path << "\n";
+    return true;
 }
 
 OutputLayer&      Model::getOutputLayer()          { return outputLayer; }
 Embedding&        Model::getEmbedding()             { return embedding; }
 TransformerBlock& Model::getTransformer(size_t i)  { return transformers[i]; }
 size_t            Model::getTransformerCount() const { return transformers.size(); }
+
+// =============================================================================
+// Phase 16: safetensors format
+//   Layout: [uint64 header_len][JSON header][raw F32 data]
+//   JSON: {"__metadata__":{...}, "name":{"dtype":"F32","shape":[r,c],"data_offsets":[s,e]}}
+// =============================================================================
+void Model::saveSafetensors(const std::string& path)
+{
+    using json = nlohmann::json;
+
+    // Collect tensors in save order
+    struct TInfo { std::string name; std::vector<float> data; int rows, cols; };
+    std::vector<TInfo> tensors;
+
+    auto addMatrix = [&](const std::string& name, Matrix& M) {
+        int r = M.getRows(), c = M.getCols();
+        std::vector<float> flat(r * c);
+        auto w = M.getWeights();
+        for (int i = 0; i < r; i++)
+            for (int j = 0; j < c; j++)
+                flat[i*c+j] = w[i][j];
+        tensors.push_back({name, std::move(flat), r, c});
+    };
+
+    // Embedding
+    {
+        std::vector<float> flat(cfg.vocabSize * cfg.dimension);
+        for (int t = 0; t < cfg.vocabSize; t++) {
+            auto v = embedding.getVector(t);
+            for (int d = 0; d < cfg.dimension; d++)
+                flat[t*cfg.dimension+d] = v[d];
+        }
+        tensors.push_back({"EMBEDDING", std::move(flat), cfg.vocabSize, cfg.dimension});
+    }
+    addMatrix("OUTPUT_WO", outputLayer.getMatrix());
+    for (int layer = 0; layer < cfg.numLayers; layer++) {
+        auto& block = transformers[layer];
+        std::string p = "LAYER." + std::to_string(layer) + ".";
+        addMatrix(p+"WQ",     block.getWq());
+        addMatrix(p+"WK",     block.getWk());
+        addMatrix(p+"WV",     block.getWv());
+        addMatrix(p+"WO",     block.getWo());
+        addMatrix(p+"FFN_W1", block.getFFN().getW1());
+        addMatrix(p+"FFN_W2", block.getFFN().getW2());
+        addMatrix(p+"FFN_W3", block.getFFN().getW3());
+    }
+
+    // Build JSON header
+    json header;
+    header["__metadata__"] = {
+        {"format",    "pt"},
+        {"dim",       cfg.dimension},
+        {"layers",    cfg.numLayers},
+        {"heads",     cfg.numHeads},
+        {"kv_heads",  cfg.numKVHeads},
+        {"vocab",     cfg.vocabSize}
+    };
+
+    uint64_t offset = 0;
+    for (auto& t : tensors) {
+        uint64_t nbytes = (uint64_t)t.data.size() * sizeof(float);
+        header[t.name] = {
+            {"dtype",        "F32"},
+            {"shape",        {t.rows, t.cols}},
+            {"data_offsets", {offset, offset + nbytes}}
+        };
+        offset += nbytes;
+    }
+
+    std::string hdrStr = header.dump();
+    // Pad header to 8-byte alignment
+    while (hdrStr.size() % 8 != 0) hdrStr += ' ';
+    uint64_t hdrLen = (uint64_t)hdrStr.size();
+
+    std::ofstream out(path, std::ios::binary);
+    out.write(reinterpret_cast<const char*>(&hdrLen), sizeof(hdrLen));
+    out.write(hdrStr.data(), (std::streamsize)hdrLen);
+    for (auto& t : tensors)
+        out.write(reinterpret_cast<const char*>(t.data.data()),
+                  (std::streamsize)(t.data.size() * sizeof(float)));
+
+    std::cout << "[MODEL] Saved (safetensors) to " << path << "\n";
+}
+
+bool Model::loadSafetensors(const std::string& path)
+{
+    using json = nlohmann::json;
+
+    std::ifstream in(path, std::ios::binary);
+    if (!in.is_open()) { std::cerr << "[MODEL] Cannot open " << path << "\n"; return false; }
+
+    uint64_t hdrLen = 0;
+    in.read(reinterpret_cast<char*>(&hdrLen), sizeof(hdrLen));
+
+    std::string hdrStr(hdrLen, '\0');
+    in.read(hdrStr.data(), (std::streamsize)hdrLen);
+
+    json header = json::parse(hdrStr);
+    uint64_t dataBase = sizeof(hdrLen) + hdrLen;  // byte offset of data section in file
+
+    // Architecture validation
+    auto& meta = header["__metadata__"];
+    int savedDim     = meta.value("dim",      0);
+    int savedLayers  = meta.value("layers",   0);
+    int savedHeads   = meta.value("heads",    0);
+    if (savedDim != cfg.dimension || savedLayers != cfg.numLayers || savedHeads != cfg.numHeads) {
+        std::cerr << "[MODEL] Safetensors mismatch:\n"
+                  << "  saved : dim=" << savedDim << " layers=" << savedLayers << " heads=" << savedHeads << "\n"
+                  << "  current: dim=" << cfg.dimension << " layers=" << cfg.numLayers << " heads=" << cfg.numHeads << "\n"
+                  << "[MODEL] Skipping load — starting from scratch.\n";
+        return false;
+    }
+
+    auto loadTensor = [&](const std::string& name, std::vector<float>& dest, int rows, int cols) {
+        if (!header.contains(name)) return;
+        auto& info = header[name];
+        uint64_t start = info["data_offsets"][0];
+        in.seekg((std::streamoff)(dataBase + start));
+        in.read(reinterpret_cast<char*>(dest.data()), (std::streamsize)(rows * cols * sizeof(float)));
+    };
+
+    // Embedding
+    {
+        std::vector<float> flat(cfg.vocabSize * cfg.dimension);
+        loadTensor("EMBEDDING", flat, cfg.vocabSize, cfg.dimension);
+        for (int t = 0; t < cfg.vocabSize; t++) {
+            std::vector<float> v(flat.begin() + t*cfg.dimension,
+                                 flat.begin() + (t+1)*cfg.dimension);
+            embedding.setVector(t, v);
+        }
+    }
+
+    auto loadMatrix = [&](const std::string& name, Matrix& M) {
+        std::vector<float> flat(M.getRows() * M.getCols());
+        loadTensor(name, flat, M.getRows(), M.getCols());
+        for (int r = 0; r < M.getRows(); r++)
+            for (int c = 0; c < M.getCols(); c++)
+                M.at(r, c) = flat[r * M.getCols() + c];
+    };
+
+    loadMatrix("OUTPUT_WO", outputLayer.getMatrix());
+    for (int layer = 0; layer < cfg.numLayers; layer++) {
+        auto& block = transformers[layer];
+        std::string p = "LAYER." + std::to_string(layer) + ".";
+        loadMatrix(p+"WQ",     block.getWq());
+        loadMatrix(p+"WK",     block.getWk());
+        loadMatrix(p+"WV",     block.getWv());
+        loadMatrix(p+"WO",     block.getWo());
+        loadMatrix(p+"FFN_W1", block.getFFN().getW1());
+        loadMatrix(p+"FFN_W2", block.getFFN().getW2());
+        loadMatrix(p+"FFN_W3", block.getFFN().getW3());
+    }
+
+    std::cout << "[MODEL] Loaded (safetensors) from " << path << "\n";
+    return true;
+}

@@ -8,9 +8,10 @@
 DPOTrainer::DPOTrainer(ModelConfig config, const std::string& refModelPath, float beta)
     : cfg(config), policy(config), reference(config), beta(beta)
 {
-    reference.load(refModelPath);
-    policy.load(refModelPath);
-    std::cout << "[DPO] Loaded reference and policy from " << refModelPath << "\n";
+    bool ok = reference.load(refModelPath);
+    if (ok) policy.load(refModelPath);
+    if (ok) std::cout << "[DPO] Loaded reference and policy from " << refModelPath << "\n";
+    else    std::cerr << "[DPO] Architecture mismatch — DPO cannot proceed without a compatible model.\n";
 }
 
 float DPOTrainer::getLR() const
@@ -130,8 +131,12 @@ void DPOTrainer::saveCheckpoint(const std::string& dir)
 
 void DPOTrainer::loadCheckpoint(const std::string& dir)
 {
-    policy.load(dir + "/model_dpo.txt");
-    std::ifstream meta(dir + "/step_dpo.txt");
-    if (meta.is_open()) meta >> globalStep;
-    std::cout << "[DPO] Loaded from step " << globalStep << "\n";
+    bool ok = policy.load(dir + "/model_dpo.txt");
+    if (ok) {
+        std::ifstream meta(dir + "/step_dpo.txt");
+        if (meta.is_open()) meta >> globalStep;
+        std::cout << "[DPO] Loaded from step " << globalStep << "\n";
+    } else {
+        std::cout << "[DPO] Architecture mismatch — starting DPO from step 0.\n";
+    }
 }
