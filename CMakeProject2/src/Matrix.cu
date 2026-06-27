@@ -330,6 +330,79 @@ void Matrix::adamUpdate(const std::vector<float>& flatGrad, float lr)
     fp16WeightsDirty = true;  // Phase 12: signal that FP16 copy needs refresh before next GEMM
 }
 
+// Phase 13: weight gradient GEMM + Adam, fully on GPU.
+// Computes W_grad (rows×cols) = dOut^T (rows×seqLen) × input (seqLen×cols)
+// then runs adamKernel — no CPU triple-loop, no host round-trip for the gradient.
+//
+// cuBLAS col-major identity: W_grad_cm (cols×rows) = input_cm (cols×seqLen) × dOut_cm^T (seqLen×rows)
+//   cublasSgemm(OP_N, OP_T, cols, rows, seqLen, …, d_input, cols, d_output, rows, …, d_grad, cols)
+void Matrix::adamUpdateGEMM(
+    const std::vector<std::vector<float>>& dOut,
+    const std::vector<std::vector<float>>& input,
+    float lr)
+{
+    int seqLen = (int)dOut.size();
+    if (seqLen == 0) return;
+
+    int n = rows * cols;
+    syncToGPU();
+
+    if (d_m == nullptr) {
+        CHECK_CUDA(cudaMalloc(&d_m,    (size_t)n * sizeof(float)));
+        CHECK_CUDA(cudaMemset(d_m, 0,  (size_t)n * sizeof(float)));
+        CHECK_CUDA(cudaMalloc(&d_v,    (size_t)n * sizeof(float)));
+        CHECK_CUDA(cudaMemset(d_v, 0,  (size_t)n * sizeof(float)));
+        CHECK_CUDA(cudaMalloc(&d_grad, (size_t)n * sizeof(float)));
+    }
+
+    // Grow d_input for flattened input (seqLen × cols)
+    size_t inCap = (size_t)seqLen * cols;
+    if (inCap > d_input_capacity) {
+        CHECK_CUDA(cudaFree(d_input));
+        d_input_capacity = inCap;
+        CHECK_CUDA(cudaMalloc((void**)&d_input, d_input_capacity * sizeof(float)));
+    }
+    // Grow d_output for flattened dOut (seqLen × rows)
+    size_t doutCap = (size_t)seqLen * rows;
+    if (doutCap > d_output_capacity) {
+        CHECK_CUDA(cudaFree(d_output));
+        d_output_capacity = doutCap;
+        CHECK_CUDA(cudaMalloc((void**)&d_output, d_output_capacity * sizeof(float)));
+    }
+
+    std::vector<float> flatInput((size_t)seqLen * cols);
+    for (int i = 0; i < seqLen; i++)
+        std::copy(input[i].begin(), input[i].end(), flatInput.begin() + (size_t)i * cols);
+    CHECK_CUDA(cudaMemcpy(d_input, flatInput.data(), flatInput.size() * sizeof(float), cudaMemcpyHostToDevice));
+
+    std::vector<float> flatDOut((size_t)seqLen * rows);
+    for (int i = 0; i < seqLen; i++)
+        std::copy(dOut[i].begin(), dOut[i].end(), flatDOut.begin() + (size_t)i * rows);
+    CHECK_CUDA(cudaMemcpy(d_output, flatDOut.data(), flatDOut.size() * sizeof(float), cudaMemcpyHostToDevice));
+
+    float alpha = 1.0f, beta = 0.0f;
+    CHECK_CUBLAS(cublasSgemm(cublasHandle,
+                CUBLAS_OP_N, CUBLAS_OP_T,
+                cols, rows, seqLen,
+                &alpha,
+                d_input,  cols,
+                d_output, rows,
+                &beta,
+                d_grad,   cols));
+
+    adamStep++;
+    constexpr float b1 = 0.9f, b2 = 0.999f, eps = 1e-8f;
+    float b1t = std::pow(b1, (float)adamStep);
+    float b2t = std::pow(b2, (float)adamStep);
+    int threads = 256, blocks = (n + threads - 1) / threads;
+    adamKernel<<<blocks, threads>>>(d_weights, d_m, d_v, d_grad, lr, b1, b2, eps, b1t, b2t, n);
+    CHECK_CUDA(cudaDeviceSynchronize());
+
+    gpuWeightsDirty  = false;
+    cpuWeightsDirty  = true;
+    fp16WeightsDirty = true;
+}
+
 std::vector<float> Matrix::multiply(const std::vector<float>& input)
 {
     syncToGPU();

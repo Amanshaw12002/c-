@@ -48,13 +48,8 @@ std::vector<std::vector<float>> OutputLayer::backwardInputAll(
 
 void OutputLayer::updateWeights(const std::vector<float>& gradient, float learningRate)
 {
-    int vocabSize    = Wo.getRows();
-    int embeddingDim = Wo.getCols();
-    std::vector<float> flatGrad((size_t)vocabSize * embeddingDim, 0.0f);
-    for (int i = 0; i < vocabSize; i++)
-        for (int j = 0; j < embeddingDim; j++)
-            flatGrad[i * embeddingDim + j] = gradient[i] * lastInput[j];
-    Wo.adamUpdate(flatGrad, learningRate);
+    // Phase 13: outer product via GEMM (seqLen=1 case)
+    Wo.adamUpdateGEMM({gradient}, {lastInput}, learningRate);
 }
 
 void OutputLayer::updateWeightsSeq(
@@ -62,18 +57,14 @@ void OutputLayer::updateWeightsSeq(
     const std::vector<float>& weights,
     float learningRate)
 {
-    int vocabSize    = Wo.getRows();
-    int embeddingDim = Wo.getCols();
-    int seqLen       = (int)grads.size();
-
-    std::vector<float> flatGrad((size_t)vocabSize * embeddingDim, 0.0f);
-    for (int t = 0; t < seqLen; t++) {
-        if (weights[t] == 0.0f) continue;
-        for (int i = 0; i < vocabSize; i++)
-            for (int j = 0; j < embeddingDim; j++)
-                flatGrad[i * embeddingDim + j] += grads[t][i] * lastInputAll[t][j];
-    }
-    Wo.adamUpdate(flatGrad, learningRate);
+    int seqLen = (int)grads.size();
+    // Scale each token's gradient by its loss mask weight, then GEMM
+    // Phase 13: replaces O(seqLen × vocabSize × embeddingDim) CPU triple-loop
+    std::vector<std::vector<float>> scaledGrads = grads;
+    for (int t = 0; t < seqLen; t++)
+        if (weights[t] != 1.0f)
+            for (auto& v : scaledGrads[t]) v *= weights[t];
+    Wo.adamUpdateGEMM(scaledGrads, lastInputAll, learningRate);
 }
 
 Matrix& OutputLayer::getMatrix() { return Wo; }

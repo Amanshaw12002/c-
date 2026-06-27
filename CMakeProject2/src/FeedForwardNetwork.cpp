@@ -59,15 +59,10 @@ std::vector<std::vector<float>> FeedForwardNetwork::backward(
     size_t seqLen = gradients.size();
 
     // --- W2 gradient ---
-    // Phase 12: one batched GEMM (W2^T × gradients) instead of seqLen separate calls
+    // Phase 12: input grad via batched W2^T × gradients GEMM
     auto dHidden = W2.multiplyBatchTranspose(gradients);
-
-    std::vector<float> flatGradW2((size_t)dimension * hiddenDimension, 0.0f);
-    for (size_t i = 0; i < seqLen; i++)
-        for (int r = 0; r < dimension; r++)
-            for (int c = 0; c < hiddenDimension; c++)
-                flatGradW2[r * hiddenDimension + c] += gradients[i][r] * lastHidden[i][c];
-    W2.adamUpdate(flatGradW2, learningRate);
+    // Phase 13: weight grad = gradients^T × lastHidden (one GEMM, replaces CPU triple-loop)
+    W2.adamUpdateGEMM(gradients, lastHidden, learningRate);
 
     // --- dropout ---
     for (size_t i = 0; i < seqLen; i++)
@@ -83,21 +78,9 @@ std::vector<std::vector<float>> FeedForwardNetwork::backward(
             dUp[i][j]   = dHidden[i][j] * silu(lastGate[i][j]);
         }
 
-    // --- W1 gradient ---
-    std::vector<float> flatGradW1((size_t)hiddenDimension * dimension, 0.0f);
-    for (size_t i = 0; i < seqLen; i++)
-        for (int r = 0; r < hiddenDimension; r++)
-            for (int c = 0; c < dimension; c++)
-                flatGradW1[r * dimension + c] += dGate[i][r] * lastInputs[i][c];
-    W1.adamUpdate(flatGradW1, learningRate);
-
-    // --- W3 gradient ---
-    std::vector<float> flatGradW3((size_t)hiddenDimension * dimension, 0.0f);
-    for (size_t i = 0; i < seqLen; i++)
-        for (int r = 0; r < hiddenDimension; r++)
-            for (int c = 0; c < dimension; c++)
-                flatGradW3[r * dimension + c] += dUp[i][r] * lastInputs[i][c];
-    W3.adamUpdate(flatGradW3, learningRate);
+    // Phase 13: W1/W3 weight gradients via GEMM (replaces CPU triple-loops)
+    W1.adamUpdateGEMM(dGate, lastInputs, learningRate);
+    W3.adamUpdateGEMM(dUp,   lastInputs, learningRate);
 
     // --- input gradient ---
     // Phase 12: two batched GEMMs instead of 2×seqLen separate calls

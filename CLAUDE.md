@@ -15,6 +15,7 @@ Phases 1–12 complete.
 - Phase 10: Gradient checkpointing — `TransformerBlock::setGradCheckpoint(true)` saves only layer input + dropout masks during forward, recomputes activations in backward; enabled via `cfg.gradCheckpoint=true`
 - Phase 11: Fused QKV projection — replaced per-head Wqs/Wks/Wvs with single `Wq[dim×dim]`, `Wk[kvDim×dim]`, `Wv[kvDim×dim]`; 3 GEMMs per layer instead of numHeads+2×numKVHeads; forward splits fused output into per-head for GPU attention; backward accumulates gradients into fused tensors; save/load uses WQ/WK/WV tags
 - Phase 12: GPU buffer caching + batched backward GEMMs — `multiplyBatchTranspose` (one GEMM for all backward input-grad passes, replacing per-token loops); persistent `d_grad` in Adam (no malloc/free per update); `fp16WeightsDirty` flag (weight FP16 re-conversion only after Adam, not every forward call); static attention scratch buffers (5 permanent device allocations for Q/K/V/S/ctx, replacing 5 malloc/frees per head per call); cached `d_input_hp` __half buffer in FP16 path
+- Phase 13: GPU weight gradient accumulation — `Matrix::adamUpdateGEMM(dOut, input, lr)` computes `W_grad = dOut^T × input` via one `cublasSgemm` (OP_N/OP_T, col-major identity), then runs Adam; replaces O(seqLen×dim²) CPU triple-loops in Wo/Wq/Wk/Wv (TransformerBlock), W1/W2/W3 (FeedForwardNetwork), and Wo (OutputLayer); flat tensors for Wq/Wk/Wv now assembled once and reused for both weight-grad GEMM and input-grad GEMM
 
 ## Active hyperparameters (ModelConfig.h / main.cpp)
 - dimension: 768
@@ -125,4 +126,4 @@ Build only works via existing CMakeCache (`cmake --build out/build/x64-Release`)
 - No loss scaling for FP16 gradients (only forward uses FP16; backward is FP32)
 - Gradient checkpointing recomputes with new dropout (different random mask vs. original forward); saves the MASKS before clearing to restore them accurately
 - Static attention scratch buffers (s_attn_Q/K/V/S/ctx) are never freed — acceptable for a single-GPU training process lifetime
-- Weight gradient accumulation loops (flatGradWq etc.) are still CPU-side O(seqLen × dim²) — next candidate for GPU kernel
+- Weight gradient accumulation loops moved to GPU via `adamUpdateGEMM` (Phase 13); only remaining CPU-side backward work is the attention score gradient loop

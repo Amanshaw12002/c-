@@ -25,6 +25,9 @@ public:
     std::vector<std::vector<float>> multiplyBatchFP16(const std::vector<std::vector<float>>& inputs);
 
     void adamUpdate(const std::vector<float>& flatGrad, float lr);
+    // Phase 13: weight grad GEMM — computes W_grad = dOut^T × input on GPU, then Adam; no CPU triple-loop
+    void adamUpdateGEMM(const std::vector<std::vector<float>>& dOut,
+                        const std::vector<std::vector<float>>& input, float lr);
 
     float& at(int row, int col);
     const float& at(int row, int col) const;

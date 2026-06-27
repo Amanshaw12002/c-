@@ -304,14 +304,8 @@ std::vector<std::vector<float>> TransformerBlock::backward(
     // Phase 12: one batched GEMM instead of seqLen separate Wo^T × dProj[i] calls
     auto dConcat = Wo.multiplyBatchTranspose(dProj);
 
-    {
-        std::vector<float> flatGradWo((size_t)dimension * dimension, 0.0f);
-        for (size_t i = 0; i < seqLen; i++)
-            for (int r = 0; r < dimension; r++)
-                for (int c = 0; c < dimension; c++)
-                    flatGradWo[r * dimension + c] += dProj[i][r] * lastConcat[i][c];
-        Wo.adamUpdate(flatGradWo, learningRate);
-    }
+    // Phase 13: Wo weight gradient via GEMM (replaces O(seqLen×dim²) CPU loop)
+    Wo.adamUpdateGEMM(dProj, lastConcat, learningRate);
 
     // --- Attention backward (unchanged — still per-head) ---
     float scale = 1.0f / std::sqrt((float)headDim);
@@ -375,44 +369,13 @@ std::vector<std::vector<float>> TransformerBlock::backward(
             }
     }
 
-    // --- Phase 11: Fused Wq/Wk/Wv gradient accumulation ---
-    // Accumulate all head gradients into one fused weight gradient per matrix.
-    // One adamUpdate per projection instead of numHeads/numKVHeads.
+    // --- Phase 11+13: Fused Wq/Wk/Wv weight gradient (Phase 13 GEMM) + input gradient (Phase 12 batched GEMM) ---
+    // Assemble flat tensors once; reuse for both weight-grad GEMM and input-grad GEMM.
     int kvDim = numKVHeads * headDim;
     std::vector<std::vector<float>> dNorm1Out(seqLen, std::vector<float>(dimension, 0.0f));
 
     {
-        std::vector<float> flatGradWq((size_t)dimension * dimension, 0.0f);
-        for (int h = 0; h < numHeads; h++) {
-            int offset = h * headDim;
-            for (size_t i = 0; i < seqLen; i++)
-                for (int r = 0; r < headDim; r++)
-                    for (int c = 0; c < dimension; c++)
-                        flatGradWq[(offset + r) * dimension + c] +=
-                            dQ_all[h][i][r] * lastNorm1Out[i][c];
-        }
-        Wq.adamUpdate(flatGradWq, learningRate);
-    }
-    {
-        std::vector<float> flatGradWk((size_t)kvDim * dimension, 0.0f);
-        std::vector<float> flatGradWv((size_t)kvDim * dimension, 0.0f);
-        for (int kv = 0; kv < numKVHeads; kv++) {
-            int offset = kv * headDim;
-            for (size_t i = 0; i < seqLen; i++)
-                for (int r = 0; r < headDim; r++)
-                    for (int c = 0; c < dimension; c++) {
-                        flatGradWk[(offset + r) * dimension + c] +=
-                            dK_kv[kv][i][r] * lastNorm1Out[i][c];
-                        flatGradWv[(offset + r) * dimension + c] +=
-                            dV_kv[kv][i][r] * lastNorm1Out[i][c];
-                    }
-        }
-        Wk.adamUpdate(flatGradWk, learningRate);
-        Wv.adamUpdate(flatGradWv, learningRate);
-    }
-
-    // dNorm1Out: Phase 12 — one batched GEMM per projection instead of seqLen separate calls
-    {
+        // dQ_flat (seqLen × dim): interleaved per-head gradients
         std::vector<std::vector<float>> dQ_flat(seqLen, std::vector<float>(dimension, 0.0f));
         for (int h = 0; h < numHeads; h++) {
             int offset = h * headDim;
@@ -420,6 +383,9 @@ std::vector<std::vector<float>> TransformerBlock::backward(
                 for (int d = 0; d < headDim; d++)
                     dQ_flat[i][offset + d] = dQ_all[h][i][d];
         }
+        // Phase 13: weight grad = dQ_flat^T × lastNorm1Out (one GEMM, replaces O(seqLen×dim²) loop)
+        Wq.adamUpdateGEMM(dQ_flat, lastNorm1Out, learningRate);
+        // Phase 12: input grad via batched W^T × dQ_flat
         auto gq_batch = Wq.multiplyBatchTranspose(dQ_flat);
         for (size_t i = 0; i < seqLen; i++)
             for (int d = 0; d < dimension; d++) dNorm1Out[i][d] += gq_batch[i][d];
@@ -435,6 +401,10 @@ std::vector<std::vector<float>> TransformerBlock::backward(
                     dV_flat[i][offset + d] = dV_kv[kv][i][d];
                 }
         }
+        // Phase 13: weight grads via GEMM
+        Wk.adamUpdateGEMM(dK_flat, lastNorm1Out, learningRate);
+        Wv.adamUpdateGEMM(dV_flat, lastNorm1Out, learningRate);
+        // Phase 12: input grads via batched GEMMs
         auto gk_batch = Wk.multiplyBatchTranspose(dK_flat);
         auto gv_batch = Wv.multiplyBatchTranspose(dV_flat);
         for (size_t i = 0; i < seqLen; i++)
