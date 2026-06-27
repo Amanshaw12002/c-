@@ -2,26 +2,24 @@
 #include <cmath>
 #include <random>
 
-static inline void adamUp(float& p, float& m, float& v, float g, float lr, int t)
+static inline float silu(float x)
 {
-    constexpr float b1 = 0.9f, b2 = 0.999f, eps = 1e-8f;
-    m = b1 * m + (1.0f - b1) * g;
-    v = b2 * v + (1.0f - b2) * g * g;
-    float mh = m / (1.0f - std::pow(b1, (float)t));
-    float vh = v / (1.0f - std::pow(b2, (float)t));
-    p -= lr * mh / (std::sqrt(vh) + eps);
+    return x / (1.0f + std::exp(-x));
+}
+
+static inline float siluGrad(float x)
+{
+    float sig = 1.0f / (1.0f + std::exp(-x));
+    return sig * (1.0f + x * (1.0f - sig));
 }
 
 FeedForwardNetwork::FeedForwardNetwork(int dimension)
     : dimension(dimension),
-      hiddenDimension(dimension * 4),
+      hiddenDimension(((int)(dimension * 8.0f / 3.0f) + 63) / 64 * 64),
       W1(hiddenDimension, dimension),
-      W2(dimension, hiddenDimension)
+      W2(dimension, hiddenDimension),
+      W3(hiddenDimension, dimension)
 {
-    mW1.assign(hiddenDimension * dimension, 0.0f);
-    vW1.assign(hiddenDimension * dimension, 0.0f);
-    mW2.assign(dimension * hiddenDimension, 0.0f);
-    vW2.assign(dimension * hiddenDimension, 0.0f);
 }
 
 std::vector<std::vector<float>> FeedForwardNetwork::forward(
@@ -29,13 +27,15 @@ std::vector<std::vector<float>> FeedForwardNetwork::forward(
 {
     if (inputs.empty()) return {};
     lastInputs = inputs;
+    size_t seqLen = inputs.size();
 
-    auto hidden = W1.multiplyBatch(inputs);
-    size_t seqLen = hidden.size();
+    lastGate = W1.multiplyBatch(inputs);
+    lastUp   = W3.multiplyBatch(inputs);
 
+    lastHidden.assign(seqLen, std::vector<float>(hiddenDimension));
     for (size_t i = 0; i < seqLen; i++)
         for (int j = 0; j < hiddenDimension; j++)
-            if (hidden[i][j] < 0.0f) hidden[i][j] = 0.0f;
+            lastHidden[i][j] = silu(lastGate[i][j]) * lastUp[i][j];
 
     dropoutMask.assign(seqLen, std::vector<float>(hiddenDimension, 1.0f));
     if (training && dropoutRate > 0.0f) {
@@ -45,12 +45,11 @@ std::vector<std::vector<float>> FeedForwardNetwork::forward(
         for (size_t i = 0; i < seqLen; i++)
             for (int j = 0; j < hiddenDimension; j++) {
                 dropoutMask[i][j] = dist(rng) ? scale : 0.0f;
-                hidden[i][j] *= dropoutMask[i][j];
+                lastHidden[i][j] *= dropoutMask[i][j];
             }
     }
 
-    lastHidden = hidden;
-    return W2.multiplyBatch(hidden);
+    return W2.multiplyBatch(lastHidden);
 }
 
 std::vector<std::vector<float>> FeedForwardNetwork::backward(
@@ -58,38 +57,59 @@ std::vector<std::vector<float>> FeedForwardNetwork::backward(
 {
     if (gradients.empty()) return {};
     size_t seqLen = gradients.size();
-    adamT++;
 
-    std::vector<std::vector<float>> gradHidden(seqLen, std::vector<float>(hiddenDimension, 0.0f));
-    for (size_t i = 0; i < seqLen; i++)
-        gradHidden[i] = W2.multiplyTranspose(gradients[i]);
+    // --- W2 gradient ---
+    // Phase 12: one batched GEMM (W2^T × gradients) instead of seqLen separate calls
+    auto dHidden = W2.multiplyBatchTranspose(gradients);
 
+    std::vector<float> flatGradW2((size_t)dimension * hiddenDimension, 0.0f);
     for (size_t i = 0; i < seqLen; i++)
         for (int r = 0; r < dimension; r++)
             for (int c = 0; c < hiddenDimension; c++)
-                adamUp(W2.at(r, c), mW2[r * hiddenDimension + c], vW2[r * hiddenDimension + c],
-                       gradients[i][r] * lastHidden[i][c], learningRate, adamT);
+                flatGradW2[r * hiddenDimension + c] += gradients[i][r] * lastHidden[i][c];
+    W2.adamUpdate(flatGradW2, learningRate);
 
+    // --- dropout ---
     for (size_t i = 0; i < seqLen; i++)
         for (int j = 0; j < hiddenDimension; j++)
-            gradHidden[i][j] *= dropoutMask[i][j];
+            dHidden[i][j] *= dropoutMask[i][j];
 
+    // --- SwiGLU backward: dGate, dUp ---
+    std::vector<std::vector<float>> dGate(seqLen, std::vector<float>(hiddenDimension));
+    std::vector<std::vector<float>> dUp(seqLen, std::vector<float>(hiddenDimension));
     for (size_t i = 0; i < seqLen; i++)
-        for (int j = 0; j < hiddenDimension; j++)
-            if (lastHidden[i][j] <= 0.0f) gradHidden[i][j] = 0.0f;
+        for (int j = 0; j < hiddenDimension; j++) {
+            dGate[i][j] = dHidden[i][j] * lastUp[i][j]   * siluGrad(lastGate[i][j]);
+            dUp[i][j]   = dHidden[i][j] * silu(lastGate[i][j]);
+        }
 
-    std::vector<std::vector<float>> gradInput(seqLen, std::vector<float>(dimension, 0.0f));
-    for (size_t i = 0; i < seqLen; i++)
-        gradInput[i] = W1.multiplyTranspose(gradHidden[i]);
-
+    // --- W1 gradient ---
+    std::vector<float> flatGradW1((size_t)hiddenDimension * dimension, 0.0f);
     for (size_t i = 0; i < seqLen; i++)
         for (int r = 0; r < hiddenDimension; r++)
             for (int c = 0; c < dimension; c++)
-                adamUp(W1.at(r, c), mW1[r * dimension + c], vW1[r * dimension + c],
-                       gradHidden[i][r] * lastInputs[i][c], learningRate, adamT);
+                flatGradW1[r * dimension + c] += dGate[i][r] * lastInputs[i][c];
+    W1.adamUpdate(flatGradW1, learningRate);
 
+    // --- W3 gradient ---
+    std::vector<float> flatGradW3((size_t)hiddenDimension * dimension, 0.0f);
+    for (size_t i = 0; i < seqLen; i++)
+        for (int r = 0; r < hiddenDimension; r++)
+            for (int c = 0; c < dimension; c++)
+                flatGradW3[r * dimension + c] += dUp[i][r] * lastInputs[i][c];
+    W3.adamUpdate(flatGradW3, learningRate);
+
+    // --- input gradient ---
+    // Phase 12: two batched GEMMs instead of 2×seqLen separate calls
+    auto gq_batch = W1.multiplyBatchTranspose(dGate);
+    auto g3_batch = W3.multiplyBatchTranspose(dUp);
+    std::vector<std::vector<float>> gradInput(seqLen, std::vector<float>(dimension));
+    for (size_t i = 0; i < seqLen; i++)
+        for (int d = 0; d < dimension; d++)
+            gradInput[i][d] = gq_batch[i][d] + g3_batch[i][d];
     return gradInput;
 }
 
 Matrix& FeedForwardNetwork::getW1() { return W1; }
 Matrix& FeedForwardNetwork::getW2() { return W2; }
+Matrix& FeedForwardNetwork::getW3() { return W3; }

@@ -4,36 +4,59 @@
 #include <fstream>
 #include <algorithm>
 #include <numeric>
+#include <unordered_set>
 #include <iostream>
 
 Model::Model(ModelConfig config)
     : cfg(config),
       embedding(config.vocabSize, config.dimension),
-      position(5000, config.dimension),
       outputLayer(config.vocabSize, config.dimension)
 {
     for (int i = 0; i < config.numLayers; i++)
-        transformers.emplace_back(config.dimension, config.numHeads, config.dropout);
+        transformers.emplace_back(config.dimension, config.numHeads, config.numKVHeads, config.dropout);
+    if (config.useFP16)        enableFP16();
+    if (config.gradCheckpoint) enableGradCheckpoint();
+}
+
+void Model::enableFP16()
+{
+    outputLayer.getMatrix().enableFP16();
+    for (auto& block : transformers) block.enableFP16();
+    // Embedding stays FP32: sparse Adam updates make FP16 embedding impractical here
+    std::cout << "[MODEL] FP16 mixed-precision enabled (tensor-core GEMM, FP32 master weights)\n";
+}
+
+void Model::enableGradCheckpoint()
+{
+    for (auto& block : transformers) block.setGradCheckpoint(true);
+    std::cout << "[MODEL] Gradient checkpointing enabled (saves ~" << cfg.numLayers
+              << "× activation memory, adds one recompute forward per backward)\n";
 }
 
 std::vector<float> Model::forward(const std::vector<int>& tokenIds, bool training)
 {
     lastTokenIds = tokenIds;
-
     std::vector<std::vector<float>> tokens;
     tokens.reserve(tokenIds.size());
-    for (size_t i = 0; i < tokenIds.size(); i++) {
-        auto e = embedding.getVector(tokenIds[i]);
-        auto p = position.getPositionVector((int)i);
-        for (size_t d = 0; d < e.size(); d++) e[d] += p[d];
-        tokens.push_back(std::move(e));
-    }
-
+    for (int id : tokenIds)
+        tokens.push_back(embedding.getVector(id));
     for (auto& block : transformers)
         tokens = block.forward(tokens, training);
-
     lastTransformerOutputs = tokens;
     return outputLayer.forward(tokens.back());
+}
+
+std::vector<std::vector<float>> Model::forwardAll(const std::vector<int>& tokenIds, bool training)
+{
+    lastTokenIds = tokenIds;
+    std::vector<std::vector<float>> tokens;
+    tokens.reserve(tokenIds.size());
+    for (int id : tokenIds)
+        tokens.push_back(embedding.getVector(id));
+    for (auto& block : transformers)
+        tokens = block.forward(tokens, training);
+    lastTransformerOutputs = tokens;
+    return outputLayer.forwardAll(tokens);
 }
 
 void Model::backward(
@@ -44,11 +67,20 @@ void Model::backward(
     auto grad = hiddenGradients;
     for (int b = (int)transformers.size() - 1; b >= 0; b--)
         grad = transformers[b].backward(grad, learningRate);
-
     for (size_t i = 0; i < lastTokenIds.size() && i < grad.size(); i++)
         embedding.updateVector(lastTokenIds[i], grad[i], learningRate);
-
     outputLayer.updateWeights(outputGradient, learningRate);
+}
+
+void Model::backwardSeq(
+    const std::vector<std::vector<float>>& hiddenGradients,
+    float learningRate)
+{
+    auto grad = hiddenGradients;
+    for (int b = (int)transformers.size() - 1; b >= 0; b--)
+        grad = transformers[b].backward(grad, learningRate);
+    for (size_t i = 0; i < lastTokenIds.size() && i < grad.size(); i++)
+        embedding.updateVector(lastTokenIds[i], grad[i], learningRate);
 }
 
 int Model::predict(const std::vector<int>& ids)
@@ -57,12 +89,21 @@ int Model::predict(const std::vector<int>& ids)
     return (int)(std::max_element(logits.begin(), logits.end()) - logits.begin());
 }
 
-int Model::sampleToken(const std::vector<float>& logits, float temperature, int topK, float topP)
+int Model::sampleToken(
+    const std::vector<float>& logits,
+    float temperature, int topK, float topP,
+    float repPenalty, const std::vector<int>& context)
 {
     int vocabSize = (int)logits.size();
-
     std::vector<float> scaled(vocabSize);
     for (int i = 0; i < vocabSize; i++) scaled[i] = logits[i] / temperature;
+
+    if (repPenalty > 1.0f && !context.empty()) {
+        std::unordered_set<int> seen(context.begin(), context.end());
+        for (int id : seen)
+            if (id >= 0 && id < vocabSize)
+                scaled[id] = (scaled[id] < 0.0f) ? scaled[id] * repPenalty : scaled[id] / repPenalty;
+    }
 
     if (topK > 0 && topK < vocabSize) {
         std::vector<float> sorted = scaled;
@@ -82,10 +123,7 @@ int Model::sampleToken(const std::vector<float>& logits, float temperature, int 
         std::iota(idx.begin(), idx.end(), 0);
         std::sort(idx.begin(), idx.end(), [&](int a, int b){ return probs[a] > probs[b]; });
         float cumsum = 0.0f;
-        for (int i : idx) {
-            cumsum += probs[i];
-            if (cumsum > topP) probs[i] = 0.0f;
-        }
+        for (int i : idx) { cumsum += probs[i]; if (cumsum > topP) probs[i] = 0.0f; }
         float s2 = 0.0f;
         for (float p : probs) s2 += p;
         for (auto& p : probs) p /= (s2 + 1e-9f);
@@ -96,20 +134,24 @@ int Model::sampleToken(const std::vector<float>& logits, float temperature, int 
     return dist(rng);
 }
 
-std::vector<int> Model::generate(
-    const std::vector<int>& prompt, int maxTokens, float temperature, int topK, float topP)
+void Model::clearKVCache()
 {
+    for (auto& block : transformers)
+        block.clearKVCache();
+}
+
+std::vector<int> Model::generate(
+    const std::vector<int>& prompt, int maxTokens,
+    float temperature, int topK, float topP, float repPenalty)
+{
+    clearKVCache();
     std::vector<int> result = prompt;
-
+    auto logits = forward(prompt, false);
     for (int i = 0; i < maxTokens; i++) {
-        std::vector<int> ctx = result;
-        if ((int)ctx.size() > cfg.contextLength)
-            ctx = std::vector<int>(ctx.end() - cfg.contextLength, ctx.end());
-
-        auto logits = forward(ctx, false);
-        int next = sampleToken(logits, temperature, topK, topP);
+        int next = sampleToken(logits, temperature, topK, topP, repPenalty, result);
         if (next == 2) break;
         result.push_back(next);
+        logits = forward({next}, false);
     }
     return result;
 }
@@ -119,10 +161,11 @@ void Model::save(const std::string& path)
     std::ofstream out(path);
     if (!out.is_open()) { std::cerr << "[MODEL] Cannot open " << path << "\n"; return; }
 
-    out << "DIM "    << cfg.dimension  << "\n"
-        << "LAYERS " << cfg.numLayers  << "\n"
-        << "HEADS "  << cfg.numHeads   << "\n"
-        << "VOCAB "  << cfg.vocabSize  << "\n";
+    out << "DIM "     << cfg.dimension   << "\n"
+        << "LAYERS "  << cfg.numLayers   << "\n"
+        << "HEADS "   << cfg.numHeads    << "\n"
+        << "KVHEADS " << cfg.numKVHeads  << "\n"
+        << "VOCAB "   << cfg.vocabSize   << "\n";
 
     auto writeMatrix = [&](const std::string& tag, Matrix& M) {
         out << tag << " " << M.getRows() << " " << M.getCols() << "\n";
@@ -144,14 +187,14 @@ void Model::save(const std::string& path)
     for (int layer = 0; layer < cfg.numLayers; layer++) {
         auto& block = transformers[layer];
         out << "LAYER " << layer << "\n";
-        for (int h = 0; h < cfg.numHeads; h++) {
-            writeMatrix("WQ_" + std::to_string(h), block.getWq(h));
-            writeMatrix("WK_" + std::to_string(h), block.getWk(h));
-            writeMatrix("WV_" + std::to_string(h), block.getWv(h));
-        }
+        // Phase 11: fused projection matrices (one matrix per projection)
+        writeMatrix("WQ", block.getWq());
+        writeMatrix("WK", block.getWk());
+        writeMatrix("WV", block.getWv());
         writeMatrix("WO", block.getWo());
         writeMatrix("FFN_W1", block.getFFN().getW1());
         writeMatrix("FFN_W2", block.getFFN().getW2());
+        writeMatrix("FFN_W3", block.getFFN().getW3());
     }
 
     std::cout << "[MODEL] Saved to " << path << "\n";
@@ -171,10 +214,11 @@ void Model::load(const std::string& path)
     };
 
     std::string tok; int val;
-    in >> tok >> val;
-    in >> tok >> val;
-    in >> tok >> val;
-    in >> tok >> val;
+    in >> tok >> val;  // DIM
+    in >> tok >> val;  // LAYERS
+    in >> tok >> val;  // HEADS
+    in >> tok >> val;  // KVHEADS
+    in >> tok >> val;  // VOCAB
 
     std::string embTag; int embVocab, embDim;
     in >> embTag >> embVocab >> embDim;
@@ -190,20 +234,19 @@ void Model::load(const std::string& path)
         std::string layerTag; int layerIdx;
         in >> layerTag >> layerIdx;
         auto& block = transformers[layer];
-        for (int h = 0; h < cfg.numHeads; h++) {
-            readMatrix(block.getWq(h));
-            readMatrix(block.getWk(h));
-            readMatrix(block.getWv(h));
-        }
+        readMatrix(block.getWq());
+        readMatrix(block.getWk());
+        readMatrix(block.getWv());
         readMatrix(block.getWo());
         readMatrix(block.getFFN().getW1());
         readMatrix(block.getFFN().getW2());
+        readMatrix(block.getFFN().getW3());
     }
 
     std::cout << "[MODEL] Loaded from " << path << "\n";
 }
 
-OutputLayer&      Model::getOutputLayer()            { return outputLayer; }
-Embedding&        Model::getEmbedding()               { return embedding; }
-TransformerBlock& Model::getTransformer(size_t i)    { return transformers[i]; }
+OutputLayer&      Model::getOutputLayer()          { return outputLayer; }
+Embedding&        Model::getEmbedding()             { return embedding; }
+TransformerBlock& Model::getTransformer(size_t i)  { return transformers[i]; }
 size_t            Model::getTransformerCount() const { return transformers.size(); }

@@ -3,7 +3,6 @@
 #include <string>
 #include "ModelConfig.h"
 #include "Embedding.h"
-#include "PositionalEncoding.h"
 #include "TransformerBlock.h"
 #include "OutputLayer.h"
 
@@ -11,11 +10,16 @@ class Model {
 public:
     Model(ModelConfig config);
 
-    std::vector<float> forward(const std::vector<int>& tokenIds, bool training = false);
+    std::vector<float>              forward(const std::vector<int>& tokenIds, bool training = false);
+    std::vector<std::vector<float>> forwardAll(const std::vector<int>& tokenIds, bool training = false);
 
     void backward(
         const std::vector<std::vector<float>>& hiddenGradients,
         const std::vector<float>& outputGradient,
+        float learningRate);
+
+    void backwardSeq(
+        const std::vector<std::vector<float>>& hiddenGradients,
         float learningRate);
 
     std::vector<int> generate(
@@ -23,12 +27,20 @@ public:
         int maxTokens,
         float temperature = 1.0f,
         int topK = 50,
-        float topP = 0.9f);
+        float topP = 0.9f,
+        float repPenalty = 1.0f);
 
     int predict(const std::vector<int>& ids);
 
     void save(const std::string& path);
     void load(const std::string& path);
+
+    void clearKVCache();
+
+    // Phase 9: enable FP16 compute across all transformer blocks and output layer
+    void enableFP16();
+    // Phase 10: enable gradient checkpointing across all transformer blocks
+    void enableGradCheckpoint();
 
     OutputLayer&      getOutputLayer();
     Embedding&        getEmbedding();
@@ -41,11 +53,11 @@ public:
     std::vector<std::vector<float>> lastTransformerOutputs;
 
 private:
-    int sampleToken(const std::vector<float>& logits, float temperature, int topK, float topP);
+    int sampleToken(const std::vector<float>& logits, float temperature, int topK, float topP,
+                    float repPenalty, const std::vector<int>& context);
 
     ModelConfig cfg;
     Embedding embedding;
-    PositionalEncoding position;
     std::vector<TransformerBlock> transformers;
     OutputLayer outputLayer;
 };

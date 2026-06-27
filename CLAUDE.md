@@ -4,88 +4,125 @@
 A from-scratch autoregressive transformer language model in C++/CUDA. Trains on a text corpus, learns BPE tokenization, and generates text. Built with cuBLAS for GPU-accelerated matrix operations.
 
 ## Current phase
-Phase 2 complete (Adam, LR schedule, causal masking, Pre-LN, BPE 1000 merges, save/load all weights including embeddings).
-Phase 3 next: KV-cache, RoPE, Flash Attention.
+Phases 1–12 complete.
+- Phase 3: RMSNorm, RoPE, KV-cache
+- Phase 4: Sequence training, instruction tuning (loss masking), repetition penalty
+- Phase 5: GPU attention kernels (CUDA — scores, softmax, context)
+- Phase 6: DPO preference optimization with frozen reference model
+- Phase 7: Architecture upgrades — GQA (12q/4kv heads), SwiGLU FFN (W1·silu×W3→W2), GPU Adam kernel, 768-dim 12-layer 2048-ctx model
+- Phase 8: Tiled attention kernels — fixes seqLen>1024 crash; shared-memory 16×16 tiled Q·Kᵀ, parallel-reduction softmax (256 threads/row), tiled A·V
+- Phase 9: FP16 mixed precision — `Matrix::enableFP16()` uses `cublasGemmEx` with tensor cores, accumulates in FP32; enabled via `cfg.useFP16=true`
+- Phase 10: Gradient checkpointing — `TransformerBlock::setGradCheckpoint(true)` saves only layer input + dropout masks during forward, recomputes activations in backward; enabled via `cfg.gradCheckpoint=true`
+- Phase 11: Fused QKV projection — replaced per-head Wqs/Wks/Wvs with single `Wq[dim×dim]`, `Wk[kvDim×dim]`, `Wv[kvDim×dim]`; 3 GEMMs per layer instead of numHeads+2×numKVHeads; forward splits fused output into per-head for GPU attention; backward accumulates gradients into fused tensors; save/load uses WQ/WK/WV tags
+- Phase 12: GPU buffer caching + batched backward GEMMs — `multiplyBatchTranspose` (one GEMM for all backward input-grad passes, replacing per-token loops); persistent `d_grad` in Adam (no malloc/free per update); `fp16WeightsDirty` flag (weight FP16 re-conversion only after Adam, not every forward call); static attention scratch buffers (5 permanent device allocations for Q/K/V/S/ctx, replacing 5 malloc/frees per head per call); cached `d_input_hp` __half buffer in FP16 path
 
-## Active hyperparameters (ModelConfig.h)
-- dimension: 128
-- numHeads: 8
-- numLayers: 4
-- contextLength: 256
+## Active hyperparameters (ModelConfig.h / main.cpp)
+- dimension: 768
+- numHeads: 12
+- numKVHeads: 4  (GQA — 3 query heads share each KV head)
+- numLayers: 12
+- contextLength: 2048
 - dropout: 0.1
 - peakLR: 3e-4
+- minLR: 1e-5
+- warmupSteps: 400
+- totalSteps: 20000
 - bpeMerges: 1000
+- repPenalty: 1.3
+- useFP16: false  (set true to enable Phase 9 tensor-core GEMMs, needs CUDA 10.1+, SM 7.0+)
+- gradCheckpoint: false  (set true to enable Phase 10, trades ~numLayers× memory for extra forward)
 
 ## Architecture
 
 ```
 Input tokens
-    → Embedding (vocabSize × dim) + PositionalEncoding (sinusoidal)
-    → TransformerBlock × 4
-        Pre-LN → MultiHead Attention (8 heads, causal masked) → residual
-        Pre-LN → FeedForwardNetwork (dim → 4×dim ReLU → dim) → residual
+    → Embedding (vocabSize × dim)
+    → TransformerBlock × 12
+        RMSNorm → MultiHead Attention (12q/4kv heads GQA, RoPE, causal masked, GPU kernels) → residual
+        RMSNorm → FeedForwardNetwork SwiGLU (W1·silu×W3→W2, hiddenDim=⌈8d/3⌉ rounded to 64) → residual
     → OutputLayer (dim → vocabSize logits)
     → softmax → cross-entropy loss
 ```
+
+## Training modes (detected from data/ files)
+| Files present | Mode |
+|---|---|
+| `training.txt` only | Pre-training (sliding window) |
+| `instruct.txt` | Instruction tuning (USER:/ASSISTANT: format, loss masked on prompt) |
+| `preference.txt` + `model.txt` | DPO (PROMPT:/CHOSEN:/REJECTED: format) |
 
 ## File map
 
 | File | Owns |
 |---|---|
 | `include/ModelConfig.h` | Single config struct — all hyperparameters live here |
-| `src/main.cpp` | Entry point: BPE (once), tokenize, split, train loop, inference |
-| `src/Model.cpp` | Assembles all components, forward/backward/generate/save/load |
-| `src/Trainer.cpp` | Training loop, LR warmup+cosine, eval loss, perplexity, checkpointing |
-| `src/TransformerBlock.cpp` | Pre-LN attention (causal masked) + FFN + residuals + Adam for attn weights |
-| `src/FeedForwardNetwork.cpp` | W1→ReLU→dropout→W2, Adam for W1/W2 |
-| `src/Matrix.cu` | cuBLAS GPU matrix ops (multiply, multiplyTranspose, multiplyBatch). Xavier init. Move semantics. |
-| `src/Embedding.cpp` | Token embedding table, Adam sparse update, setVector for load |
-| `src/OutputLayer.cpp` | Linear projection to vocab logits, Adam update |
-| `src/LayerNorm.cpp` | Per-token layer norm + backward |
+| `src/main.cpp` | Entry point: BPE (once), mode detection, train loop, inference |
+| `src/Model.cpp` | Assembles all components, forward/forwardAll/backward/backwardSeq/generate/save/load |
+| `src/Trainer.cpp` | Pre-train + instruct-tune loops, LR warmup+cosine, eval, checkpointing |
+| `src/DPOTrainer.cpp` | DPO: policy + frozen reference, trainStep, save/load |
+| `src/TransformerBlock.cpp` | RMSNorm, RoPE, KV-cache, GPU causal attention, fused QKV, FFN, Adam |
+| `src/FeedForwardNetwork.cpp` | SwiGLU: W1→silu×W3→dropout→W2, Adam for W1/W2/W3 |
+| `src/Matrix.cu` | cuBLAS ops + CUDA attention kernels + Phase 12 buffer caching |
+| `src/Embedding.cpp` | Token embedding table, Adam sparse update |
+| `src/OutputLayer.cpp` | Linear projection to vocab logits, forwardAll/backwardInputAll/updateWeightsSeq |
+| `src/LayerNorm.cpp` | RMSNorm forward + backward |
 | `src/BPETrainer.cpp` | BPE training (1000 merges), saves vocab.json + merges.json |
 | `src/Tokenizer.cpp` | Loads BPE vocab/merges, encode (BOS/EOS), decode (stops at EOS) |
-| `src/Dataset.cpp` | Sliding window examples, train/val split (shuffled, seed=42) |
-| `src/PositionalEncoding.cpp` | Sinusoidal PE table, precomputed up to 5000 positions |
+| `src/Dataset.cpp` | Sliding window, instruct examples, preference structs, train/val split |
 | `src/CrossEntropyLoss.cpp` | -log(p), clamped at 1e-7 |
 
 ## Key design decisions
 
-**Pre-LayerNorm**: norm happens before attention/FFN, not after residual. Enables stable training at depth. Standard in modern LLMs.
+**RMSNorm**: replaces LayerNorm — no mean subtraction, just RMS scaling. Faster and equally stable.
 
-**Causal masking**: future positions set to -1e9 before softmax. Model cannot see tokens it hasn't predicted yet.
+**RoPE**: rotary position embeddings applied to Q and K before attention. Precomputed [4096 × headDim] tables. Inverse rotation applied to dQ/dK in backward.
 
-**Adam per-component**: each component (TransformerBlock, FeedForwardNetwork, OutputLayer, Embedding) owns its own moment vectors and runs Adam internally. Optimizer change = touch those 4 files.
+**KV-cache**: training uses full attention; inference appends K/V per step, attends over full cache history. `clearKVCache()` called before each new sequence.
 
-**Gradient flow**: Trainer calls model.forward() → computes softmax → calls outputLayer.backward() for gradient → calls outputLayer.backwardInput() for hidden gradient → calls model.backward() which runs transformer blocks backward then updates embeddings and output layer.
+**GPU attention**: three tiled CUDA kernels — `tiledAttnScoresKernel` (Q·Kᵀ + causal mask, 16×16 tiles), `tiledAttnSoftmaxKernel` (row-wise, 256-thread parallel reduction), `tiledAttnContextKernel` (A·V, 16×16 tiles). Scratch buffers (d_Q/K/V/S/ctx) are static persistent allocations (Phase 12).
 
-**Save/load**: saves EMBEDDING section first (vocabSize × dim), then OUTPUT_WO, then per-layer WQ/WK/WV/WO/FFN_W1/FFN_W2. Adam moments are NOT saved (training resumes with fresh moments but correct weights).
+**Fused QKV**: single `Wq[dim×dim]`, `Wk[kvDim×dim]`, `Wv[kvDim×dim]` matrices. 3 GEMMs per layer instead of numHeads+2×numKVHeads=20. Forward splits the fused output into per-head slices for GPU attention; backward accumulates per-head gradients back into fused weight matrices.
 
-**BPE runs once**: vocab.json/merges.json are checked before training. If they exist, BPE is skipped. This ensures token IDs stay consistent across runs so loaded weights remain valid.
+**Sequence training**: `forwardAll()` returns logits for all positions; `updateWeightsSeq()` + `backwardSeq()` accumulate gradients in one Adam step across masked positions.
 
-**Special tokens**: PAD=0, BOS=1, EOS=2. Reserved before any learned tokens in both BPETrainer and Tokenizer.
+**Batched backward GEMMs**: `multiplyBatchTranspose()` computes W^T × grad in one cuBLAS SGEMM (CUBLAS_OP_N/CUBLAS_OP_N, m=cols/n=batch/k=rows). Used in all backward input-gradient passes (Wo, Wq, Wk, Wv, W1, W2, W3). Replaces seqLen separate `multiplyTranspose` calls per matrix per layer.
+
+**DPO**: policy and reference both loaded from same checkpoint. margin = β·((logπ_w − logref_w) − (logπ_l − logref_l)); loss = −log σ(margin); w = β·(1−σ). Reference never updated.
+
+**Adam per-component**: each component owns its own moment vectors and persistent `d_grad` buffer (allocated alongside d_m/d_v on first update, never freed). Optimizer change = touch TransformerBlock, FeedForwardNetwork, OutputLayer, Embedding.
+
+**Save/load**: EMBEDDING → OUTPUT_WO → per-layer WQ/WK/WV/WO/FFN_W1/FFN_W2/FFN_W3. Adam moments not saved.
+
+**BPE runs once**: vocab.json/merges.json checked before training. If present, skipped to keep token IDs stable across runs.
+
+**Special tokens**: PAD=0, BOS=1, EOS=2. Hardcoded in BPETrainer and Tokenizer.
 
 ## Build
 ```
 build.bat          # configure + build debug
 build.bat release  # configure + build release
 ```
-Requires: CMake 3.8+, CUDA Toolkit, MSVC
+Requires: CMake 3.8+, CUDA Toolkit, MSVC. `VsDevCmd.bat -arch=amd64` is called automatically in build.bat.
+Build only works via existing CMakeCache (`cmake --build out/build/x64-Release`). Reconfigure fails due to x86/x64 linker conflict in CMake's CUDA test — pre-existing env issue.
 
 ## Data paths (hardcoded in main.cpp)
 - Corpus: `CMakeProject2/data/training.txt`
+- Instruct: `CMakeProject2/data/instruct.txt`
+- Preference: `CMakeProject2/data/preference.txt`
 - Checkpoint dir: `CMakeProject2/data/`
 - Vocab: `CMakeProject2/data/vocab.json`
 - Model: `CMakeProject2/data/model.txt`
+- DPO model: `CMakeProject2/data/model_dpo.txt`
 
 ## What NOT to do
 - Do not merge Matrix.cu with other files — it must be compiled by nvcc
 - Do not change token IDs for PAD/BOS/EOS (hardcoded as 0/1/2 in multiple places)
-- Do not call Matrix::at() in tight loops — each call sets gpuWeightsDirty=true, triggering a full GPU sync on the next GPU op
+- Do not call Matrix::at() in tight loops — triggers full GPU sync on next op
 - Do not add constructor to TransformerBlock without passing numHeads — it comes from ModelConfig
 
-## Known limitations / next steps
-- Adam weight updates call Matrix::at() in O(seqLen × headDim × dim) loops → slow, needs batched CPU update
-- No KV-cache — generation is O(N²)
-- Sinusoidal PE → should migrate to RoPE for longer context
-- No mixed precision (all FP32)
-- No instruction-tuning data format yet
+## Known limitations
+- `attnScoresKernel` backward still runs on CPU (attention weight gradients computed in TransformerBlock::backward loop)
+- No loss scaling for FP16 gradients (only forward uses FP16; backward is FP32)
+- Gradient checkpointing recomputes with new dropout (different random mask vs. original forward); saves the MASKS before clearing to restore them accurately
+- Static attention scratch buffers (s_attn_Q/K/V/S/ctx) are never freed — acceptable for a single-GPU training process lifetime
+- Weight gradient accumulation loops (flatGradWq etc.) are still CPU-side O(seqLen × dim²) — next candidate for GPU kernel

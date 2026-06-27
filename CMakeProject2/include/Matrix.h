@@ -6,40 +6,69 @@ class Matrix
 {
 public:
     Matrix(int rows, int cols);
-    ~Matrix(); // Destructor to free GPU memory
+    ~Matrix();
     Matrix(const Matrix& other) = delete;
     Matrix& operator=(const Matrix& other) = delete;
 
-    // 2. ALLOW "Moving" (Stealing pointers safely from temporary objects)
     Matrix(Matrix&& other) noexcept;
     Matrix& operator=(Matrix&& other) noexcept;
+
     std::vector<float> multiply(const std::vector<float>& input);
     std::vector<float> multiplyTranspose(const std::vector<float>& input);
-
-    // NEW: Batch multiplication for lightning-fast GPU processing
     std::vector<std::vector<float>> multiplyBatch(const std::vector<std::vector<float>>& inputs);
+    // Phase 12: batched W^T × grad — one GEMM instead of seqLen separate multiplyTranspose calls
+    std::vector<std::vector<float>> multiplyBatchTranspose(const std::vector<std::vector<float>>& inputs);
 
-    // Provide familiar access for the rest of the CPU codebase
+    // Phase 9: FP16 mixed precision — weights converted to FP16 on-the-fly, accumulate in FP32
+    void enableFP16();
+    bool isFP16Enabled() const { return fp16Enabled; }
+    std::vector<std::vector<float>> multiplyBatchFP16(const std::vector<std::vector<float>>& inputs);
+
+    void adamUpdate(const std::vector<float>& flatGrad, float lr);
+
     float& at(int row, int col);
     const float& at(int row, int col) const;
     std::vector<std::vector<float>> getWeights() const;
 
-    // Inside Matrix.h public section:
     int getRows() const { return rows; }
     int getCols() const { return cols; }
+
 private:
-    void syncToGPU(); // Pushes CPU weights to GPU if they changed
+    void syncToGPU();
+    void syncFromGPU() const;
 
     int rows;
     int cols;
 
-    std::vector<float> h_weights; // Flat 1D CPU array
-    float* d_weights;             // Flat 1D GPU array
-    float* d_input;               // GPU memory buffer for input
-    float* d_output;              // GPU memory buffer for output
+    std::vector<float> h_weights;
+    float* d_weights  = nullptr;
+    float* d_input    = nullptr;
+    float* d_output   = nullptr;
+    float* d_m        = nullptr;
+    float* d_v        = nullptr;
 
-    size_t d_input_capacity;      // Track allocated memory size
-    size_t d_output_capacity;     // Track allocated memory size
+    size_t d_input_capacity  = 0;
+    size_t d_output_capacity = 0;
 
-    bool gpuWeightsDirty;         // Tracks if CPU weights were updated
+    bool  gpuWeightsDirty  = true;
+    bool  cpuWeightsDirty  = false;
+    int   adamStep         = 0;
+
+    bool  fp16Enabled        = false;
+    bool  fp16WeightsDirty   = true;   // Phase 12: only re-convert weights after Adam update
+    void* d_weights_fp16     = nullptr;  // __half* internally
+    void* d_input_hp         = nullptr;  // __half* — cached FP16 input buffer (Phase 12)
+    size_t d_input_hp_capacity = 0;
+
+    float* d_grad            = nullptr;  // Phase 12: persistent Adam gradient buffer
 };
+
+struct AttentionOutput {
+    std::vector<std::vector<float>> context;
+    std::vector<std::vector<float>> weights;
+};
+
+AttentionOutput gpuScaledCausalAttention(
+    const std::vector<std::vector<float>>& Q,
+    const std::vector<std::vector<float>>& K,
+    const std::vector<std::vector<float>>& V);

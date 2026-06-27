@@ -4,6 +4,7 @@
 #include "Model.h"
 #include "CrossEntropyLoss.h"
 #include "TrainingExample.h"
+#include "Dataset.h"
 #include "ModelConfig.h"
 
 struct EpochResult {
@@ -20,7 +21,12 @@ public:
         const std::vector<TrainingExample>& trainSet,
         const std::vector<TrainingExample>& valSet);
 
+    EpochResult trainInstructEpoch(
+        const std::vector<InstructExample>& trainSet,
+        const std::vector<InstructExample>& valSet);
+
     float evalLoss(const std::vector<TrainingExample>& examples);
+    float evalInstructLoss(const std::vector<InstructExample>& examples);
 
     Model& getModel();
     int    getStep() const { return globalStep; }
@@ -30,6 +36,7 @@ public:
 
 private:
     float trainStep(const std::vector<int>& ids, int targetId);
+    float trainStepSeq(const InstructExample& ex);
     float getLR() const;
 
     ModelConfig      cfg;

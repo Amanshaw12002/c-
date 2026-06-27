@@ -63,6 +63,46 @@ float Trainer::trainStep(const std::vector<int>& ids, int targetId)
     return lossFn.compute(probs, targetId);
 }
 
+float Trainer::trainStepSeq(const InstructExample& ex)
+{
+    float lr = getLR();
+
+    auto allLogits = model.forwardAll(ex.inputIds, true);
+
+    int vocabSize = (int)allLogits[0].size();
+    int seqLen    = (int)allLogits.size();
+
+    std::vector<std::vector<float>> allGrads(seqLen, std::vector<float>(vocabSize, 0.0f));
+    float totalLoss   = 0.0f;
+    float totalWeight = 0.0f;
+
+    for (int t = 0; t < seqLen; t++) {
+        if (ex.weights[t] == 0.0f) continue;
+
+        float maxL = *std::max_element(allLogits[t].begin(), allLogits[t].end());
+        float sumE = 0.0f;
+        std::vector<float> probs(vocabSize);
+        for (int i = 0; i < vocabSize; i++) { probs[i] = std::exp(allLogits[t][i] - maxL); sumE += probs[i]; }
+        for (auto& p : probs) p /= (sumE + 1e-9f);
+
+        allGrads[t] = probs;
+        allGrads[t][ex.targetIds[t]] -= 1.0f;
+        for (auto& g : allGrads[t]) g *= ex.weights[t];
+
+        totalLoss   += -std::log(std::max(probs[ex.targetIds[t]], 1e-7f)) * ex.weights[t];
+        totalWeight += ex.weights[t];
+    }
+
+    model.getOutputLayer().updateWeightsSeq(allGrads, ex.weights, lr);
+
+    auto hiddenGrads = model.getOutputLayer().backwardInputAll(allGrads);
+    clipGrad2D(hiddenGrads);
+    model.backwardSeq(hiddenGrads, lr);
+
+    globalStep++;
+    return (totalWeight > 0.0f) ? totalLoss / totalWeight : 0.0f;
+}
+
 EpochResult Trainer::trainEpoch(
     const std::vector<TrainingExample>& trainSet,
     const std::vector<TrainingExample>& valSet)
@@ -73,6 +113,21 @@ EpochResult Trainer::trainEpoch(
 
     float trainLoss = totalLoss / (float)trainSet.size();
     float vLoss     = evalLoss(valSet);
+    float ppl       = std::exp(vLoss);
+
+    return { trainLoss, vLoss, ppl };
+}
+
+EpochResult Trainer::trainInstructEpoch(
+    const std::vector<InstructExample>& trainSet,
+    const std::vector<InstructExample>& valSet)
+{
+    float totalLoss = 0.0f;
+    for (const auto& ex : trainSet)
+        totalLoss += trainStepSeq(ex);
+
+    float trainLoss = totalLoss / (float)trainSet.size();
+    float vLoss     = evalInstructLoss(valSet);
     float ppl       = std::exp(vLoss);
 
     return { trainLoss, vLoss, ppl };
@@ -91,6 +146,29 @@ float Trainer::evalLoss(const std::vector<TrainingExample>& examples)
         for (int i = 0; i < vocabSize; i++) { probs[i] = std::exp(logits[i] - maxL); sumE += probs[i]; }
         for (auto& p : probs) p /= (sumE + 1e-9f);
         total += lossFn.compute(probs, ex.targetId);
+    }
+    return total / (float)examples.size();
+}
+
+float Trainer::evalInstructLoss(const std::vector<InstructExample>& examples)
+{
+    if (examples.empty()) return 0.0f;
+    float total = 0.0f;
+    for (const auto& ex : examples) {
+        auto allLogits = model.forwardAll(ex.inputIds, false);
+        int vocabSize = (int)allLogits[0].size();
+        float loss = 0.0f, wt = 0.0f;
+        for (int t = 0; t < (int)allLogits.size(); t++) {
+            if (ex.weights[t] == 0.0f) continue;
+            float maxL = *std::max_element(allLogits[t].begin(), allLogits[t].end());
+            float sumE = 0.0f;
+            std::vector<float> probs(vocabSize);
+            for (int i = 0; i < vocabSize; i++) { probs[i] = std::exp(allLogits[t][i] - maxL); sumE += probs[i]; }
+            for (auto& p : probs) p /= (sumE + 1e-9f);
+            loss += -std::log(std::max(probs[ex.targetIds[t]], 1e-7f));
+            wt   += 1.0f;
+        }
+        total += (wt > 0.0f) ? loss / wt : 0.0f;
     }
     return total / (float)examples.size();
 }

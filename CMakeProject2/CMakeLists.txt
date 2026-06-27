@@ -35,9 +35,11 @@ add_executable(
     include/Model.h
  include/Trainer.h
  "include/ModelConfig.h"
- "include/TrainingExample.h" "src/TrainingExample.cpp" "include/Dataset.h" "src/Dataset.cpp" "include/Debug.h" "include/MultiheadAttention.h" "src/MultiheadAttention.cpp" "include/FeedForwardNetwork.h" "src/FeedForwardNetwork.cpp")
+ "include/TrainingExample.h" "src/TrainingExample.cpp" "include/Dataset.h" "src/Dataset.cpp" "include/Debug.h" "include/MultiheadAttention.h" "src/MultiheadAttention.cpp" "include/FeedForwardNetwork.h" "src/FeedForwardNetwork.cpp"
+    "include/DPOTrainer.h" "src/DPOTrainer.cpp")
  
 set_property(TARGET CMakeProject2 PROPERTY CXX_STANDARD 20)
 
 find_package(CUDAToolkit REQUIRED)
 target_link_libraries(CMakeProject2 PRIVATE CUDA::cublas)
+
