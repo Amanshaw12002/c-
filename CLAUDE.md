@@ -4,7 +4,7 @@
 A from-scratch autoregressive transformer language model in C++/CUDA. Trains on a text corpus, learns BPE tokenization, and generates text. Built with cuBLAS for GPU-accelerated matrix operations.
 
 ## Current phase
-Phases 1–18 complete.
+Phases 1–19 complete.
 - Phase 3: RMSNorm, RoPE, KV-cache
 - Phase 4: Sequence training, instruction tuning (loss masking), repetition penalty
 - Phase 5: GPU attention kernels (CUDA — scores, softmax, context)
@@ -19,6 +19,7 @@ Phases 1–18 complete.
 - Phase 14: (reserved for sentencepiece — pending git clone approval)
 - Phase 15: Flash Attention 2 — `gpuFlashCausalAttention` / `gpuFlashCausalAttentionBwd`; three new CUDA kernels (fa2FwdKernel, fa2BwdDqKernel, fa2BwdDkvKernel); O(N) HBM traffic vs O(N²) for naive approach; eliminates stored N×N weight matrix, stores only L[N] log-sum-exp normaliser per head; backward recomputes P_ij on-the-fly; replaces the last CPU attention backward loop (previously the only remaining CPU-side backward work)
 - Phase 16: safetensors format — `Model::saveSafetensors` / `loadSafetensors`; binary F32 + JSON header with shape/dtype metadata; architecture mismatch detected at load time from header; Trainer checkpoint now writes `.safetensors`, falls back to legacy `.txt` on load; readable by Python/HuggingFace tools
+- Phase 19: fused multi-head FA2 — `gpuFlashCausalAttentionFused`/`FusedBwd` launch all heads at once (grid.y = query head, GQA mapping in-kernel) on fused-layout tensors (Q/O [N,H*d], K/V [N,KV*d], L [H*N]); replaces 16 per-head kernel calls + transfers per layer per direction with one, and deletes every per-head split/concat/accumulate CPU loop in TransformerBlock; dK/dV under GQA written to per-query-head scratch then summed by `gqaReduceKernel` (no write races); block caches collapsed to fused 2D (`lastKf`/`lastVf`/`lastAttnLf`; `lastConcat` doubles as FA2 output O for backward). Next: device-resident residual stream (RMSNorm/residual/RoPE/dropout kernels, activations never leave GPU between layers)
 - Phase 18: fast checkpoint I/O + resume fixes — `Matrix::setWeightsFlat`/`getWeightsFlat` (one memcpy per tensor instead of rows×cols `at()` calls; checkpoint load minutes→seconds); main.cpp resume/DPO gates accept `model.safetensors` OR legacy `model.txt` (Trainer stopped writing model.txt in Phase 16, so resume was silently broken once the legacy file was gone); DPOTrainer loads either format by extension. Next candidate: GPU-resident activations (keep residual stream on device across layers; RMSNorm/residual/RoPE/dropout kernels; per-head splits as device pointer offsets)
 - Phase 17: convergence + eval fixes — (1) final RMSNorm (`Model::finalNorm`, parameter-free) before OutputLayer: without it the un-normalized residual stream saturated logits at ±10 from init (loss ~12 vs ln(vocab)≈3), model could never converge; (2) `clearKVCache()` before each example in `Trainer::evalLoss`/`evalInstructLoss`: eval uses the inference (KV-cache) path and the cache was never cleared — corrupted val loss and eventually overflowed the 4096-entry RoPE table (access-violation crash, exit code 5, ~epoch 20); (3) pre-training switched from per-prefix `trainStep` (one full forward/backward per target token) to sequence training over non-overlapping context windows via `trainInstructEpoch` with all-ones loss weights — ~seqLen× faster per epoch; tiny corpora may leave the val split empty, so checkpointing gates on train loss then; (4) `std::unitbuf` on cout so logs survive crashes
 
@@ -131,7 +132,7 @@ A bare `cmake --build` from a plain shell fails at link with LNK2001 (missing MS
 - Do not add constructor to TransformerBlock without passing numHeads — it comes from ModelConfig
 
 ## Known limitations
-- FA2 backward processes one head at a time on GPU; dK/dV kernel iterates i=j..N which is serial per-block (could be further parallelised with atomics)
+- FA2 dK/dV kernel iterates i=j..N which is serial per-block (could be further parallelised); heads are batched in one launch since Phase 19
 - No loss scaling for FP16 gradients (only forward uses FP16; backward is FP32)
 - Gradient checkpointing recomputes with new dropout (different random mask vs. original forward); saves the MASKS before clearing to restore them accurately
 - Static attention scratch buffers (s_attn_Q/K/V/S/ctx) are never freed — acceptable for a single-GPU training process lifetime

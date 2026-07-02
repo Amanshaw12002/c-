@@ -62,13 +62,12 @@ private:
     std::vector<std::vector<float>> lastNorm1Out;
     std::vector<std::vector<float>> lastPostAttn;
     std::vector<std::vector<float>> lastNorm2Out;
-    // lastQ stored fused [seqLen, dim]; lastK/lastV split per-KV-head for backward reuse
-    std::vector<std::vector<float>>              lastQ;   // [seqLen, dim]
-    std::vector<std::vector<std::vector<float>>> lastK;   // [numKVHeads, seqLen, headDim]
-    std::vector<std::vector<std::vector<float>>> lastV;   // [numKVHeads, seqLen, headDim]
-    // Phase 15: FA2 replaces O(N²) weight storage with O(N) log-sum-exp normaliser per head
-    std::vector<std::vector<float>>              lastAttnL;    // [numHeads, seqLen]
-    std::vector<std::vector<std::vector<float>>> lastAttnOut;  // [numHeads, seqLen, headDim]
+    // Phase 19: all attention caches kept in fused layout — no per-head 3D tensors.
+    // lastConcat doubles as the fused FA2 output O for backward.
+    std::vector<std::vector<float>> lastQ;      // [seqLen, dim]
+    std::vector<std::vector<float>> lastKf;     // [seqLen, kvDim]
+    std::vector<std::vector<float>> lastVf;     // [seqLen, kvDim]
+    std::vector<float>              lastAttnLf; // [numHeads*seqLen] log-sum-exp
     std::vector<std::vector<float>> lastConcat;
     std::vector<std::vector<float>> attnDropoutMask;
 

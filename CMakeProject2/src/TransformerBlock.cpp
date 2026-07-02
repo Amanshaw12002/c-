@@ -19,12 +19,8 @@ TransformerBlock::TransformerBlock(int dimension, int numHeads, int numKVHeads, 
 {
     ffn.setDropout(dropout);
 
-    lastAttnL.resize(numHeads);
-    lastAttnOut.resize(numHeads);
     kCache.resize(numKVHeads);
     vCache.resize(numKVHeads);
-    lastK.resize(numKVHeads);
-    lastV.resize(numKVHeads);
 
     constexpr int maxPos = 4096;
     ropeCosTbl.assign(maxPos, std::vector<float>(headDim));
@@ -131,44 +127,19 @@ std::vector<std::vector<float>> TransformerBlock::forward(
 
     if (training) {
         // --- Phase 11: Fused Q/K/V projection (3 GEMMs instead of numHeads+2*numKVHeads) ---
-        lastQ = Wq.multiplyBatch(lastNorm1Out);  // [seqLen, dim]
-        auto fusedK = Wk.multiplyBatch(lastNorm1Out);  // [seqLen, numKVHeads*headDim]
-        auto fusedV = Wv.multiplyBatch(lastNorm1Out);
+        lastQ  = Wq.multiplyBatch(lastNorm1Out);  // [seqLen, dim]
+        lastKf = Wk.multiplyBatch(lastNorm1Out);  // [seqLen, numKVHeads*headDim]
+        lastVf = Wv.multiplyBatch(lastNorm1Out);
 
         // RoPE applied in fused format
-        applyRoPEFused(lastQ, numHeads, 0);
-        applyRoPEFused(fusedK, numKVHeads, 0);
+        applyRoPEFused(lastQ,  numHeads,   0);
+        applyRoPEFused(lastKf, numKVHeads, 0);
 
-        // Split K and V into per-KV-head storage for attention and backward
-        for (int kv = 0; kv < numKVHeads; kv++) {
-            lastK[kv].assign(seqLen, std::vector<float>(headDim));
-            lastV[kv].assign(seqLen, std::vector<float>(headDim));
-            int kvOff = kv * headDim;
-            for (size_t t = 0; t < seqLen; t++)
-                for (int d = 0; d < headDim; d++) {
-                    lastK[kv][t][d] = fusedK[t][kvOff + d];
-                    lastV[kv][t][d] = fusedV[t][kvOff + d];
-                }
-        }
-
-        // Phase 15: per-head FA2 forward — stores L (log-sum-exp) instead of full weight matrix
-        for (int h = 0; h < numHeads; h++) {
-            int kv     = h * numKVHeads / numHeads;
-            int offset = h * headDim;
-
-            std::vector<std::vector<float>> Qh(seqLen, std::vector<float>(headDim));
-            for (size_t t = 0; t < seqLen; t++)
-                for (int d = 0; d < headDim; d++)
-                    Qh[t][d] = lastQ[t][offset + d];
-
-            auto fa = gpuFlashCausalAttention(Qh, lastK[kv], lastV[kv]);
-            lastAttnL[h]   = fa.L;
-            lastAttnOut[h] = fa.context;
-
-            for (size_t i = 0; i < seqLen; i++)
-                for (int d = 0; d < headDim; d++)
-                    concat[i][offset + d] = fa.context[i][d];
-        }
+        // Phase 19: fused multi-head FA2 — one launch covers all heads, no per-head
+        // split/concat loops or transfers; GQA mapping happens in-kernel
+        auto fa = gpuFlashCausalAttentionFused(lastQ, lastKf, lastVf, numHeads, numKVHeads);
+        lastAttnLf = std::move(fa.L);
+        concat     = std::move(fa.context);
     } else {
         // Inference: build KV cache with fused projection
         int startPos = (int)kCache[0].size();
@@ -256,10 +227,9 @@ std::vector<std::vector<float>> TransformerBlock::forward(
 
         lastNorm1Out = {};
         lastQ        = {};
-        lastK.assign(numKVHeads, {});
-        lastV.assign(numKVHeads, {});
-        lastAttnL.assign(numHeads, {});
-        lastAttnOut.assign(numHeads, {});
+        lastKf       = {};
+        lastVf       = {};
+        lastAttnLf   = {};
         lastConcat   = {};
         lastPostAttn = {};
         lastNorm2Out = {};
@@ -309,86 +279,31 @@ std::vector<std::vector<float>> TransformerBlock::backward(
     // Phase 13: Wo weight gradient via GEMM (replaces O(seqLen×dim²) CPU loop)
     Wo.adamUpdateGEMM(dProj, lastConcat, learningRate);
 
-    // --- Phase 15: FA2 attention backward — GPU recompute, no stored N×N weights ---
-    std::vector<std::vector<std::vector<float>>> dQ_all(numHeads,
-        std::vector<std::vector<float>>(seqLen, std::vector<float>(headDim, 0.0f)));
-    std::vector<std::vector<std::vector<float>>> dK_kv(numKVHeads,
-        std::vector<std::vector<float>>(seqLen, std::vector<float>(headDim, 0.0f)));
-    std::vector<std::vector<std::vector<float>>> dV_kv(numKVHeads,
-        std::vector<std::vector<float>>(seqLen, std::vector<float>(headDim, 0.0f)));
+    // --- Phase 19: fused multi-head FA2 backward — one launch for all heads.
+    // dConcat is already the fused dO; lastConcat is the fused O. Gradients come
+    // back in fused layout (dQ [N,dim], dK/dV [N,kvDim] GQA-reduced on device),
+    // so they feed the weight/input GEMMs directly with no per-head assembly.
+    auto g = gpuFlashCausalAttentionFusedBwd(lastQ, lastKf, lastVf,
+                                             lastConcat, dConcat, lastAttnLf,
+                                             numHeads, numKVHeads);
 
-    for (int h = 0; h < numHeads; h++) {
-        int kv     = h * numKVHeads / numHeads;
-        int offset = h * headDim;
+    // Inverse RoPE on dQ and dK (gradients are in rotated space)
+    applyRoPEInverseFused(g.dQ, numHeads,   0);
+    applyRoPEInverseFused(g.dK, numKVHeads, 0);
 
-        // Extract per-head Q, O, dO.
-        std::vector<std::vector<float>> Qh(seqLen, std::vector<float>(headDim));
-        std::vector<std::vector<float>> Oh(seqLen, std::vector<float>(headDim));
-        std::vector<std::vector<float>> dOh(seqLen, std::vector<float>(headDim));
-        for (size_t t = 0; t < seqLen; t++)
-            for (int d = 0; d < headDim; d++) {
-                Qh[t][d]  = lastQ[t][offset + d];
-                Oh[t][d]  = lastAttnOut[h][t][d];
-                dOh[t][d] = dConcat[t][offset + d];
-            }
-
-        // GPU FA2 backward: recomputes P_ij on-the-fly from Q,K,V,L
-        auto g = gpuFlashCausalAttentionBwd(Qh, lastK[kv], lastV[kv],
-                                             Oh, dOh, lastAttnL[h]);
-
-        // Inverse RoPE on dQ and dK (same as before — gradients are in rotated space)
-        applyRoPEInverse(g.dQ, 0);
-        applyRoPEInverse(g.dK, 0);
-
-        dQ_all[h] = std::move(g.dQ);
-        for (size_t i = 0; i < seqLen; i++)
-            for (int d = 0; d < headDim; d++) {
-                dK_kv[kv][i][d] += g.dK[i][d];
-                dV_kv[kv][i][d] += g.dV[i][d];
-            }
-    }
-
-    // --- Phase 11+13: Fused Wq/Wk/Wv weight gradient (Phase 13 GEMM) + input gradient (Phase 12 batched GEMM) ---
-    // Assemble flat tensors once; reuse for both weight-grad GEMM and input-grad GEMM.
-    int kvDim = numKVHeads * headDim;
     std::vector<std::vector<float>> dNorm1Out(seqLen, std::vector<float>(dimension, 0.0f));
 
-    {
-        // dQ_flat (seqLen × dim): interleaved per-head gradients
-        std::vector<std::vector<float>> dQ_flat(seqLen, std::vector<float>(dimension, 0.0f));
-        for (int h = 0; h < numHeads; h++) {
-            int offset = h * headDim;
-            for (size_t i = 0; i < seqLen; i++)
-                for (int d = 0; d < headDim; d++)
-                    dQ_flat[i][offset + d] = dQ_all[h][i][d];
-        }
-        // Phase 13: weight grad = dQ_flat^T × lastNorm1Out (one GEMM, replaces O(seqLen×dim²) loop)
-        Wq.adamUpdateGEMM(dQ_flat, lastNorm1Out, learningRate);
-        // Phase 12: input grad via batched W^T × dQ_flat
-        auto gq_batch = Wq.multiplyBatchTranspose(dQ_flat);
-        for (size_t i = 0; i < seqLen; i++)
-            for (int d = 0; d < dimension; d++) dNorm1Out[i][d] += gq_batch[i][d];
-    }
-    {
-        std::vector<std::vector<float>> dK_flat(seqLen, std::vector<float>(kvDim, 0.0f));
-        std::vector<std::vector<float>> dV_flat(seqLen, std::vector<float>(kvDim, 0.0f));
-        for (int kv = 0; kv < numKVHeads; kv++) {
-            int offset = kv * headDim;
-            for (size_t i = 0; i < seqLen; i++)
-                for (int d = 0; d < headDim; d++) {
-                    dK_flat[i][offset + d] = dK_kv[kv][i][d];
-                    dV_flat[i][offset + d] = dV_kv[kv][i][d];
-                }
-        }
-        // Phase 13: weight grads via GEMM
-        Wk.adamUpdateGEMM(dK_flat, lastNorm1Out, learningRate);
-        Wv.adamUpdateGEMM(dV_flat, lastNorm1Out, learningRate);
-        // Phase 12: input grads via batched GEMMs
-        auto gk_batch = Wk.multiplyBatchTranspose(dK_flat);
-        auto gv_batch = Wv.multiplyBatchTranspose(dV_flat);
-        for (size_t i = 0; i < seqLen; i++)
-            for (int d = 0; d < dimension; d++) dNorm1Out[i][d] += gk_batch[i][d] + gv_batch[i][d];
-    }
+    // Phase 13: weight grads via GEMM; Phase 12: input grads via batched GEMMs
+    Wq.adamUpdateGEMM(g.dQ, lastNorm1Out, learningRate);
+    Wk.adamUpdateGEMM(g.dK, lastNorm1Out, learningRate);
+    Wv.adamUpdateGEMM(g.dV, lastNorm1Out, learningRate);
+
+    auto gq_batch = Wq.multiplyBatchTranspose(g.dQ);
+    auto gk_batch = Wk.multiplyBatchTranspose(g.dK);
+    auto gv_batch = Wv.multiplyBatchTranspose(g.dV);
+    for (size_t i = 0; i < seqLen; i++)
+        for (int d = 0; d < dimension; d++)
+            dNorm1Out[i][d] += gq_batch[i][d] + gk_batch[i][d] + gv_batch[i][d];
 
     auto dInputsFromNorm1 = norm1.backward(dNorm1Out);
 

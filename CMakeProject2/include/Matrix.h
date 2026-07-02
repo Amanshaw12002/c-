@@ -102,3 +102,30 @@ FlashAttnGrad gpuFlashCausalAttentionBwd(
     const std::vector<std::vector<float>>& O,
     const std::vector<std::vector<float>>& dO,
     const std::vector<float>&              L);
+
+// Phase 19: fused multi-head FA2 — all heads in one launch on fused-layout
+// tensors (Q/O [N, H*d], K/V [N, KV*d]); GQA head mapping happens in-kernel.
+struct FlashAttnFusedResult {
+    std::vector<std::vector<float>> context;   // [N, H*d]
+    std::vector<float>              L;         // [H*N] log-sum-exp per head/row
+};
+
+struct FlashAttnFusedGrad {
+    std::vector<std::vector<float>> dQ;        // [N, H*d]
+    std::vector<std::vector<float>> dK, dV;    // [N, KV*d] (GQA-reduced)
+};
+
+FlashAttnFusedResult gpuFlashCausalAttentionFused(
+    const std::vector<std::vector<float>>& Qf,
+    const std::vector<std::vector<float>>& Kf,
+    const std::vector<std::vector<float>>& Vf,
+    int numHeads, int numKVHeads);
+
+FlashAttnFusedGrad gpuFlashCausalAttentionFusedBwd(
+    const std::vector<std::vector<float>>& Qf,
+    const std::vector<std::vector<float>>& Kf,
+    const std::vector<std::vector<float>>& Vf,
+    const std::vector<std::vector<float>>& Of,
+    const std::vector<std::vector<float>>& dOf,
+    const std::vector<float>&              L,
+    int numHeads, int numKVHeads);
