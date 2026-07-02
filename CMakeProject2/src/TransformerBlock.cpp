@@ -321,7 +321,7 @@ std::vector<std::vector<float>> TransformerBlock::backward(
         int kv     = h * numKVHeads / numHeads;
         int offset = h * headDim;
 
-        // Extract per-head Q, O, dO
+        // Extract per-head Q, O, dO.
         std::vector<std::vector<float>> Qh(seqLen, std::vector<float>(headDim));
         std::vector<std::vector<float>> Oh(seqLen, std::vector<float>(headDim));
         std::vector<std::vector<float>> dOh(seqLen, std::vector<float>(headDim));

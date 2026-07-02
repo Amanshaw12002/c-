@@ -138,6 +138,7 @@ float Trainer::evalLoss(const std::vector<TrainingExample>& examples)
     if (examples.empty()) return 0.0f;
     float total = 0.0f;
     for (const auto& ex : examples) {
+        model.clearKVCache();  // eval uses the inference path — stale cache corrupts attention and overflows RoPE tables
         auto logits = model.forward(ex.inputIds, false);
         int vocabSize = (int)logits.size();
         std::vector<float> probs(vocabSize);
@@ -155,6 +156,7 @@ float Trainer::evalInstructLoss(const std::vector<InstructExample>& examples)
     if (examples.empty()) return 0.0f;
     float total = 0.0f;
     for (const auto& ex : examples) {
+        model.clearKVCache();
         auto allLogits = model.forwardAll(ex.inputIds, false);
         int vocabSize = (int)allLogits[0].size();
         float loss = 0.0f, wt = 0.0f;

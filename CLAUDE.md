@@ -4,7 +4,7 @@
 A from-scratch autoregressive transformer language model in C++/CUDA. Trains on a text corpus, learns BPE tokenization, and generates text. Built with cuBLAS for GPU-accelerated matrix operations.
 
 ## Current phase
-Phases 1–16 complete.
+Phases 1–17 complete.
 - Phase 3: RMSNorm, RoPE, KV-cache
 - Phase 4: Sequence training, instruction tuning (loss masking), repetition penalty
 - Phase 5: GPU attention kernels (CUDA — scores, softmax, context)
@@ -19,6 +19,7 @@ Phases 1–16 complete.
 - Phase 14: (reserved for sentencepiece — pending git clone approval)
 - Phase 15: Flash Attention 2 — `gpuFlashCausalAttention` / `gpuFlashCausalAttentionBwd`; three new CUDA kernels (fa2FwdKernel, fa2BwdDqKernel, fa2BwdDkvKernel); O(N) HBM traffic vs O(N²) for naive approach; eliminates stored N×N weight matrix, stores only L[N] log-sum-exp normaliser per head; backward recomputes P_ij on-the-fly; replaces the last CPU attention backward loop (previously the only remaining CPU-side backward work)
 - Phase 16: safetensors format — `Model::saveSafetensors` / `loadSafetensors`; binary F32 + JSON header with shape/dtype metadata; architecture mismatch detected at load time from header; Trainer checkpoint now writes `.safetensors`, falls back to legacy `.txt` on load; readable by Python/HuggingFace tools
+- Phase 17: convergence + eval fixes — (1) final RMSNorm (`Model::finalNorm`, parameter-free) before OutputLayer: without it the un-normalized residual stream saturated logits at ±10 from init (loss ~12 vs ln(vocab)≈3), model could never converge; (2) `clearKVCache()` before each example in `Trainer::evalLoss`/`evalInstructLoss`: eval uses the inference (KV-cache) path and the cache was never cleared — corrupted val loss and eventually overflowed the 4096-entry RoPE table (access-violation crash, exit code 5, ~epoch 20); (3) pre-training switched from per-prefix `trainStep` (one full forward/backward per target token) to sequence training over non-overlapping context windows via `trainInstructEpoch` with all-ones loss weights — ~seqLen× faster per epoch; tiny corpora may leave the val split empty, so checkpointing gates on train loss then; (4) `std::unitbuf` on cout so logs survive crashes
 
 ## Active hyperparameters (ModelConfig.h / main.cpp)
 - dimension: 1024
@@ -44,6 +45,7 @@ Input tokens
     → TransformerBlock × 16
         RMSNorm → MultiHead Attention (16q/4kv heads GQA, RoPE, causal masked, GPU kernels) → residual
         RMSNorm → FeedForwardNetwork SwiGLU (W1·silu×W3→W2, hiddenDim=⌈8d/3⌉ rounded to 64) → residual
+    → final RMSNorm (parameter-free — Phase 17)
     → OutputLayer (dim → vocabSize logits)
     → softmax → cross-entropy loss
 ```
@@ -87,7 +89,9 @@ Input tokens
 
 **Fused QKV**: single `Wq[dim×dim]`, `Wk[kvDim×dim]`, `Wv[kvDim×dim]` matrices. 3 GEMMs per layer instead of numHeads+2×numKVHeads=20. Forward splits the fused output into per-head slices for GPU attention; backward accumulates per-head gradients back into fused weight matrices.
 
-**Sequence training**: `forwardAll()` returns logits for all positions; `updateWeightsSeq()` + `backwardSeq()` accumulate gradients in one Adam step across masked positions.
+**Sequence training**: `forwardAll()` returns logits for all positions; `updateWeightsSeq()` + `backwardSeq()` accumulate gradients in one Adam step across masked positions. Pre-training also uses this path (Phase 17): corpus is cut into non-overlapping context-length windows with loss weight 1.0 at every position.
+
+**Eval clears KV cache**: `evalLoss`/`evalInstructLoss` run the inference path, so they call `model.clearKVCache()` before every example. Any new code that calls `forward(ids, false)` or `forwardAll(ids, false)` must clear the cache first or attention reads stale history and RoPE positions eventually overflow the 4096-entry table.
 
 **Batched backward GEMMs**: `multiplyBatchTranspose()` computes W^T × grad in one cuBLAS SGEMM (CUBLAS_OP_N/CUBLAS_OP_N, m=cols/n=batch/k=rows). Used in all backward input-gradient passes (Wo, Wq, Wk, Wv, W1, W2, W3). Replaces seqLen separate `multiplyTranspose` calls per matrix per layer.
 
@@ -108,6 +112,7 @@ build.bat release  # configure + build release
 ```
 Requires: CMake 3.8+, CUDA Toolkit, MSVC. `VsDevCmd.bat -arch=amd64` is called automatically in build.bat.
 Build only works via existing CMakeCache (`cmake --build out/build/x64-Release`). Reconfigure fails due to x86/x64 linker conflict in CMake's CUDA test — pre-existing env issue.
+A bare `cmake --build` from a plain shell fails at link with LNK2001 (missing MSVC runtime lib paths) — run it inside the VS dev environment: `cmd /c '"...\VsDevCmd.bat" -arch=amd64 >nul 2>&1 && cmake --build out/build/x64-release'`.
 
 ## Data paths (hardcoded in main.cpp)
 - Corpus: `CMakeProject2/data/training.txt`

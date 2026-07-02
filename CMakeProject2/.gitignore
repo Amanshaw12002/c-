@@ -1,0 +1,5 @@
+# Model checkpoints and training artifacts (large / regenerable)
+data/*.safetensors
+data/model*.txt
+data/step.txt
+data/*.bak

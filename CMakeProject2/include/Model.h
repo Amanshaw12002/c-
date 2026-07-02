@@ -5,6 +5,7 @@
 #include "Embedding.h"
 #include "TransformerBlock.h"
 #include "OutputLayer.h"
+#include "LayerNorm.h"
 
 class Model {
 public:
@@ -63,5 +64,6 @@ private:
     ModelConfig cfg;
     Embedding embedding;
     std::vector<TransformerBlock> transformers;
+    LayerNorm finalNorm;  // final RMSNorm — keeps residual-stream growth out of the logits (parameter-free)
     OutputLayer outputLayer;
 };

@@ -47,7 +47,8 @@ std::vector<float> Model::forward(const std::vector<int>& tokenIds, bool trainin
     for (auto& block : transformers)
         tokens = block.forward(tokens, training);
     lastTransformerOutputs = tokens;
-    return outputLayer.forward(tokens.back());
+    auto normed = finalNorm.normalize(tokens);
+    return outputLayer.forward(normed.back());
 }
 
 std::vector<std::vector<float>> Model::forwardAll(const std::vector<int>& tokenIds, bool training)
@@ -60,7 +61,7 @@ std::vector<std::vector<float>> Model::forwardAll(const std::vector<int>& tokenI
     for (auto& block : transformers)
         tokens = block.forward(tokens, training);
     lastTransformerOutputs = tokens;
-    return outputLayer.forwardAll(tokens);
+    return outputLayer.forwardAll(finalNorm.normalize(tokens));
 }
 
 void Model::backward(
@@ -68,7 +69,7 @@ void Model::backward(
     const std::vector<float>& outputGradient,
     float learningRate)
 {
-    auto grad = hiddenGradients;
+    auto grad = finalNorm.backward(hiddenGradients);
     for (int b = (int)transformers.size() - 1; b >= 0; b--)
         grad = transformers[b].backward(grad, learningRate);
     for (size_t i = 0; i < lastTokenIds.size() && i < grad.size(); i++)
@@ -80,7 +81,7 @@ void Model::backwardSeq(
     const std::vector<std::vector<float>>& hiddenGradients,
     float learningRate)
 {
-    auto grad = hiddenGradients;
+    auto grad = finalNorm.backward(hiddenGradients);
     for (int b = (int)transformers.size() - 1; b >= 0; b--)
         grad = transformers[b].backward(grad, learningRate);
     for (size_t i = 0; i < lastTokenIds.size() && i < grad.size(); i++)

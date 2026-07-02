@@ -64,6 +64,8 @@ static std::vector<PreferenceExample> parsePreferenceFile(
 
 int main()
 {
+    std::cout << std::unitbuf;  // flush every write — keeps logs intact if the process crashes
+
     ModelConfig cfg;
     // Phase 11: scaled model (GQA 16q/4kv, SwiGLU FFN, 1024 dim, 16 layers, 2048 ctx)
     cfg.dimension      = 1024;
@@ -102,7 +104,6 @@ int main()
     cfg.vocabSize = tokenizer.getVocabularySize();
     std::cout << "[SYSTEM] Vocab: " << cfg.vocabSize << "\n";
 
-    // --- Phase 6: DPO ---
     if (fileExists(PREFER_PATH) && fileExists(CHECKPOINT_DIR + "/model.txt")) {
         std::cout << "[SYSTEM] Preference data + pretrained model found. Running DPO.\n";
 
@@ -195,20 +196,34 @@ int main()
         auto ids = tokenizer.encode(buf.str(), false);
         std::cout << "[SYSTEM] Tokens: " << ids.size() << "\n";
 
-        Dataset dataset;
-        auto split = dataset.createSplit(ids, cfg.contextLength, 0.1f);
+        // Sequence pre-training: non-overlapping windows, loss on every position.
+        // One forward/backward learns all targets in a window instead of one
+        // full forward per target (the old per-prefix trainStep path).
+        std::vector<InstructExample> allExamples;
+        for (size_t start = 0; start + 1 < ids.size(); start += cfg.contextLength) {
+            size_t end = std::min(ids.size(), start + (size_t)cfg.contextLength + 1);
+            InstructExample ex;
+            ex.inputIds.assign(ids.begin() + start, ids.begin() + end - 1);
+            ex.targetIds.assign(ids.begin() + start + 1, ids.begin() + end);
+            ex.weights.assign(ex.inputIds.size(), 1.0f);
+            allExamples.push_back(std::move(ex));
+        }
+
+        auto split = Dataset::splitInstruct(allExamples, 0.1f);
         std::cout << "[SYSTEM] Train: " << split.train.size()
                   << "  Val: " << split.val.size() << "\n";
 
         for (int epoch = 0; epoch < 50; epoch++) {
-            auto result = trainer.trainEpoch(split.train, split.val);
+            auto result = trainer.trainInstructEpoch(split.train, split.val);
             std::cout << "Epoch " << epoch
                       << "  Step "   << trainer.getStep()
                       << "  Train: " << result.trainLoss
                       << "  Val: "   << result.valLoss
                       << "  PPL: "   << result.perplexity << "\n";
-            if (result.valLoss < bestValLoss) {
-                bestValLoss = result.valLoss;
+            // Tiny corpora can leave the val split empty — gate checkpoints on train loss then
+            float gateLoss = split.val.empty() ? result.trainLoss : result.valLoss;
+            if (gateLoss < bestValLoss) {
+                bestValLoss = gateLoss;
                 trainer.saveCheckpoint(CHECKPOINT_DIR);
             }
         }
