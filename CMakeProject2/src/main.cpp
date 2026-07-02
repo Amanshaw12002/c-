@@ -104,13 +104,20 @@ int main()
     cfg.vocabSize = tokenizer.getVocabularySize();
     std::cout << "[SYSTEM] Vocab: " << cfg.vocabSize << "\n";
 
-    if (fileExists(PREFER_PATH) && fileExists(CHECKPOINT_DIR + "/model.txt")) {
+    // Trainer saves .safetensors since Phase 16; model.txt only exists for legacy checkpoints
+    bool hasCheckpoint = fileExists(CHECKPOINT_DIR + "/model.safetensors")
+                      || fileExists(CHECKPOINT_DIR + "/model.txt");
+
+    if (fileExists(PREFER_PATH) && hasCheckpoint) {
         std::cout << "[SYSTEM] Preference data + pretrained model found. Running DPO.\n";
 
         auto examples = parsePreferenceFile(PREFER_PATH, tokenizer);
         std::cout << "[SYSTEM] Preference examples: " << examples.size() << "\n";
 
-        DPOTrainer dpo(cfg, CHECKPOINT_DIR + "/model.txt", 0.1f);
+        std::string refPath = fileExists(CHECKPOINT_DIR + "/model.safetensors")
+                            ? CHECKPOINT_DIR + "/model.safetensors"
+                            : CHECKPOINT_DIR + "/model.txt";
+        DPOTrainer dpo(cfg, refPath, 0.1f);
 
         if (fileExists(CHECKPOINT_DIR + "/model_dpo.txt"))
             dpo.loadCheckpoint(CHECKPOINT_DIR);
@@ -148,7 +155,7 @@ int main()
     // --- Phase 4: Instruction tuning ---
     Trainer trainer(cfg);
 
-    if (fileExists(CHECKPOINT_DIR + "/model.txt")) {
+    if (hasCheckpoint) {
         std::cout << "[SYSTEM] Checkpoint found. Resuming...\n";
         trainer.loadCheckpoint(CHECKPOINT_DIR);
     } else {

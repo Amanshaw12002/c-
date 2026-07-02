@@ -279,13 +279,7 @@ void Model::saveSafetensors(const std::string& path)
     std::vector<TInfo> tensors;
 
     auto addMatrix = [&](const std::string& name, Matrix& M) {
-        int r = M.getRows(), c = M.getCols();
-        std::vector<float> flat(r * c);
-        auto w = M.getWeights();
-        for (int i = 0; i < r; i++)
-            for (int j = 0; j < c; j++)
-                flat[i*c+j] = w[i][j];
-        tensors.push_back({name, std::move(flat), r, c});
+        tensors.push_back({name, M.getWeightsFlat(), M.getRows(), M.getCols()});
     };
 
     // Embedding
@@ -397,11 +391,9 @@ bool Model::loadSafetensors(const std::string& path)
     }
 
     auto loadMatrix = [&](const std::string& name, Matrix& M) {
-        std::vector<float> flat(M.getRows() * M.getCols());
+        std::vector<float> flat((size_t)M.getRows() * M.getCols());
         loadTensor(name, flat, M.getRows(), M.getCols());
-        for (int r = 0; r < M.getRows(); r++)
-            for (int c = 0; c < M.getCols(); c++)
-                M.at(r, c) = flat[r * M.getCols() + c];
+        M.setWeightsFlat(flat);
     };
 
     loadMatrix("OUTPUT_WO", outputLayer.getMatrix());

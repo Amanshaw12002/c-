@@ -33,6 +33,10 @@ public:
     const float& at(int row, int col) const;
     std::vector<std::vector<float>> getWeights() const;
 
+    // Phase 18: bulk row-major weight transfer — one memcpy instead of rows×cols at() calls
+    void setWeightsFlat(const std::vector<float>& flat);
+    const std::vector<float>& getWeightsFlat() const;
+
     int getRows() const { return rows; }
     int getCols() const { return cols; }
 

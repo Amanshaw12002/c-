@@ -290,6 +290,20 @@ const float& Matrix::at(int row, int col) const
     return h_weights[row * cols + col];
 }
 
+void Matrix::setWeightsFlat(const std::vector<float>& flat)
+{
+    h_weights.assign(flat.begin(), flat.begin() + (size_t)rows * cols);
+    cpuWeightsDirty  = false;
+    gpuWeightsDirty  = true;
+    fp16WeightsDirty = true;
+}
+
+const std::vector<float>& Matrix::getWeightsFlat() const
+{
+    syncFromGPU();
+    return h_weights;
+}
+
 std::vector<std::vector<float>> Matrix::getWeights() const
 {
     syncFromGPU();

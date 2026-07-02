@@ -8,8 +8,10 @@
 DPOTrainer::DPOTrainer(ModelConfig config, const std::string& refModelPath, float beta)
     : cfg(config), policy(config), reference(config), beta(beta)
 {
-    bool ok = reference.load(refModelPath);
-    if (ok) policy.load(refModelPath);
+    bool safetensors = refModelPath.size() > 12 &&
+                       refModelPath.compare(refModelPath.size() - 12, 12, ".safetensors") == 0;
+    bool ok = safetensors ? reference.loadSafetensors(refModelPath) : reference.load(refModelPath);
+    if (ok) ok = safetensors ? policy.loadSafetensors(refModelPath) : policy.load(refModelPath);
     if (ok) std::cout << "[DPO] Loaded reference and policy from " << refModelPath << "\n";
     else    std::cerr << "[DPO] Architecture mismatch — DPO cannot proceed without a compatible model.\n";
 }
